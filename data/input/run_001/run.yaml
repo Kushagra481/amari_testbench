@@ -1,0 +1,24 @@
+synthetic: true
+repetition: 1
+seed: 42
+wall_time_s: 3.887376
+reconstruction_frame: estimated_world
+experiment:
+  dataset: SYNTHETIC
+  sequence: room_loop
+  policy: information_aware
+  memory_budget_mb: 700.0
+  pruning_threshold: 0.05
+  merge_threshold: 0.01
+  compression:
+    method: synthetic
+    factor: 4.0
+  slam:
+    keyframe_interval: 5
+    frame_rate_hz: 30.0
+information:
+  state_dim: 6
+  same_state: true
+  same_linearization_point: true
+  same_gauge: true
+  gauge_dim: 0

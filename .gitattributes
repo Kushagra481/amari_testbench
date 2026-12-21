@@ -1,0 +1,7 @@
+# Consistent line endings for source files on every platform.
+* text=auto eol=lf
+
+# Never rewrite data: results record the SHA-256 of their input files.
+data/** -text
+*.ply binary
+*.npz binary

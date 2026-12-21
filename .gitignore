@@ -1,0 +1,11 @@
+# Environments and caches
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Generated experiment outputs (reproducible from inputs)
+/data/synthetic/*
+/results/*
+/mlruns/
+/mlflow.db*
+!.gitkeep

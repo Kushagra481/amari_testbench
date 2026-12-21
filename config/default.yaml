@@ -1,0 +1,55 @@
+# ---------------------------------------------------------------------------
+# Default testbench configuration.
+#
+# Precedence for experiment metadata, highest first:
+#   command-line flag  >  run.yaml inside the run directory  >  this file
+#
+# Everything under `evaluation` defines HOW runs are scored. A fingerprint of
+# that block is stored with every result, and results with different
+# fingerprints cannot be compared.
+# ---------------------------------------------------------------------------
+
+experiment:
+  dataset: null               # e.g. TUM_RGBD
+  sequence: null              # e.g. fr1_desk
+  policy: null                # no_pruning | fifo | opacity | geometry_based | information_aware
+  memory_budget_mb: null      # GPU budget in MB (1 MB = 1024^2 bytes); null = unbounded
+  pruning_threshold: null
+  merge_threshold: null
+  compression: {}             # free-form, e.g. {method: quantization, bits: 8}
+  slam: {}                    # free-form SLAM settings worth recording
+
+evaluation:
+  trajectory:
+    # Estimated and ground-truth poses further apart in time are not paired.
+    max_time_difference_s: 0.02
+    # RPE interval, counted in associated estimated poses.
+    rpe_delta_frames: 1
+
+  reconstruction:
+    # Distances at which precision, recall and F-score are reported.
+    f_score_thresholds_m: [0.02, 0.05, 0.10]
+    # Both clouds are downsampled to this voxel size first, so that a policy is
+    # not rewarded or punished for point density alone. null disables it.
+    voxel_size_m: 0.01
+    # none: compare using the coordinate frames as declared by the run.
+    # icp:  refine the fit first. This can hide real drift, so it is opt-in.
+    registration: none
+    icp_max_distance_m: 0.10
+    # An ICP result whose inlier fraction is below this is rejected.
+    icp_min_fitness: 0.50
+
+mlflow:
+  enabled: true
+  experiment_name: amari-slam-memory
+  # SQLite, because recent MLflow releases refuse the ./mlruns file backend.
+  # Relative paths are resolved against the project root.
+  tracking_uri: sqlite:///mlflow.db
+  artifact_dir: mlruns
+
+rerun:
+  enabled: true
+  # Display-only cap on points per cloud. Metrics always use the full clouds.
+  max_points: 200000
+
+output_dir: results
