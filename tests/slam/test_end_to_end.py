@@ -1,0 +1,215 @@
+"""Both passes on a small rendered sequence in the TUM layout."""
+
+from __future__ import annotations
+
+import json
+import shutil
+
+import cv2
+import numpy as np
+import pytest
+
+from amari import dataset
+from amari.config import AmariConfig, config_from_dict
+from amari.dataset import TumSequence
+from amari.poses import invert
+from amari.records import RecordReader
+from amari_testbench.errors import InputError
+from amari_testbench.geometry import matrices_to_quaternions
+
+from .conftest import make_pose
+from .test_frontend import texture  # noqa: F401  Fixture shared between both files.
+
+FRAMES = 40
+FX, FY, CX, CY, _ = dataset.CALIBRATIONS["freiburg3"]
+
+
+def camera_path() -> list[np.ndarray]:
+    return [make_pose([0, 0.003 * i, 0], [0.01 * i, 0.03 * np.sin(i / 8), 0.004 * i]) for i in range(FRAMES)]
+
+
+@pytest.fixture(scope="module")
+def sequence_path(tmp_path_factory, texture):  # noqa: F811
+    """A textured wall 2 m away, seen by a moving camera."""
+    root = tmp_path_factory.mktemp("tum") / "rgbd_dataset_freiburg3_wall"
+    (root / "rgb").mkdir(parents=True)
+    (root / "depth").mkdir()
+    matrix = np.array([[FX, 0, CX], [0, FY, CY], [0, 0, 1]])
+    unit = 2.0 / 500
+    plane = np.array([[unit, 0, -800 * unit], [0, unit, -600 * unit], [0, 0, 2.0], [0, 0, 1]])
+    y, x = np.mgrid[0:480, 0:640]
+    rays = np.stack([(x - CX) / FX, (y - CY) / FY, np.ones_like(x, float)], -1)
+    color = cv2.applyColorMap(texture, cv2.COLORMAP_TWILIGHT)
+    lists = {"rgb": [], "depth": [], "groundtruth": []}
+
+    for index, pose in enumerate(camera_path()):
+        time = 100 + index / 30
+        name = f"{time:.6f}.png"
+        cv2.imwrite(str(root / "rgb" / name), cv2.warpPerspective(color, matrix @ (invert(pose) @ plane)[:3], (640, 480)))
+        depth = (2.0 - pose[2, 3]) / (rays @ pose[:3, :3].T)[..., 2]
+        cv2.imwrite(str(root / "depth" / name), (depth * dataset.DEPTH_SCALE).astype(np.uint16))
+        quaternion = matrices_to_quaternions(pose[None, :3, :3])[0]
+        lists["rgb"].append(f"{time:.6f} rgb/{name}")
+        lists["depth"].append(f"{time:.6f} depth/{name}")
+        lists["groundtruth"].append(" ".join(f"{v:.6f}" for v in (time, *pose[:3, 3], *quaternion)))
+
+    for name, lines in lists.items():
+        (root / f"{name}.txt").write_text("# comment\n" + "\n".join(lines) + "\n")
+
+    return root
+
+
+class FakeDepthNetwork:
+    """Correct shape, wrong scale: what a monocular network typically delivers."""
+
+    revision = "fake"
+
+    def __init__(self, name: str) -> None:
+        pass
+
+    def __call__(self, image: np.ndarray) -> np.ndarray:
+        return np.full(image.shape[:2], 2.4, np.float32)
+
+
+def make_config(sequence_path, runs, **backend) -> AmariConfig:
+    return config_from_dict(
+        {
+            "dataset": {"path": str(sequence_path)},
+            "frontend": {"features": "orb"},
+            "backend": {
+                "mapping": {"iterations": 25, "max_gaussians": 12000, "new_gaussians": 5000},
+                "information": {"min_eigenvalue": 0.0, "max_condition": 1e12},
+                **backend,
+            },
+            "runs_dir": str(runs),
+        }
+    )
+
+
+@pytest.fixture(scope="module")
+def completed(sequence_path, tmp_path_factory):
+    """Run everything once; the tests below inspect the result."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs an NVIDIA GPU")
+
+    from amari.backend.pipeline import run_backend
+    from amari.frontend import pipeline
+
+    config = make_config(sequence_path, tmp_path_factory.mktemp("runs"))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pipeline, "DepthEstimator", FakeDepthNetwork)
+        frontend = pipeline.run_frontend(config)
+
+    return config, frontend, run_backend(config, frontend)
+
+
+def test_records_are_complete_and_ordered(completed):
+    reader = RecordReader(completed[1])
+    reader.validate()
+    assert len(reader) == FRAMES
+    assert [frame["frame_id"] for frame, _ in reader] == list(range(FRAMES))
+    assert reader.manifest["config"]["frontend"]["features"] == "orb"
+    np.testing.assert_array_equal(reader.image(3), TumSequence(completed[0].dataset).frame(3).image)
+
+
+@pytest.mark.parametrize(
+    ("damage", "message"),
+    [
+        (lambda run: (run / "rgb" / "000005.png").unlink(), "image is missing"),
+        (lambda run: (run / "depth" / "000000.npz").unlink(), "keyframe depth is missing"),
+        (lambda run: edit(run, "pose", lambda pose: 2 * pose), "invalid pose"),
+        (lambda run: edit(run, "landmark_ids", lambda ids: ids[:-1]), "'landmark_ids' has"),
+        (lambda run: edit(run, "matches", lambda m: m + 10_000), "a match refers to a feature that does not exist"),
+    ],
+)
+def test_damaged_records_are_detected(completed, tmp_path, damage, message):
+    copy = tmp_path / "run"
+    shutil.copytree(completed[1], copy)
+    damage(copy)
+    with pytest.raises(InputError, match=message):
+        RecordReader(copy).validate()
+
+
+def edit(run, key, change) -> None:
+    path = run / "frames" / "000004.npz"
+    with np.load(path) as data:
+        arrays = dict(data)
+    arrays[key] = change(arrays[key])
+    np.savez(path, **arrays)
+
+
+def test_trajectory_is_accurate_and_the_scale_error_is_reported(completed):
+    from amari.evaluation import evaluate_frontend
+
+    result = evaluate_frontend(completed[1])["trajectory"]
+    assert result["associated_poses"] == FRAMES
+    assert result["ate_rmse_m"] < 0.01
+    # The fake network overestimates depth by 2.4 / 2.0.
+    assert result["scale_factor"] == pytest.approx(2.0 / 2.4, rel=0.05)
+    assert result["ate_rmse_without_scaling_m"] > result["ate_rmse_m"]
+
+
+def test_backend_metrics_and_recording(completed):
+    from amari.evaluation import evaluate_backend
+    from amari.viewer import write_recording
+
+    _, frontend, backend = completed
+    result = evaluate_backend(backend, frontend)
+    assert result["rendering"]["withheld_frames"] == FRAMES // 10
+    assert result["rendering"]["psnr_db"] > 15
+    assert result["geometry"]["accuracy_median_m"] < 0.03
+    assert result["memory"]["final_gaussians"] <= 12000
+    assert result["planning"]["requests"] >= 1
+
+    recording = write_recording(frontend, backend, backend / "recording.rrd")
+    assert recording.stat().st_size > 100_000
+
+
+def test_export_is_scored_by_the_testbench(completed, tmp_path):
+    """The independent testbench must agree with the pipeline's own ATE."""
+    from amari.evaluation import evaluate_backend
+    from amari.export import export_run
+    from amari_testbench.config import EvaluationConfig, ExperimentConfig
+    from amari_testbench.evaluation import evaluate_run
+    from amari_testbench.ingestion.run_loader import load_run, resolve_experiment
+
+    _, frontend, backend = completed
+    own = evaluate_backend(backend, frontend)["trajectory_after_revision"]
+    exported = export_run(frontend, backend, tmp_path / "exported")
+    run = load_run(exported)
+    experiment = resolve_experiment(ExperimentConfig(), run.metadata, {})
+    result = evaluate_run(run, experiment, EvaluationConfig())
+    assert result.metrics.values["tracking/ate_rmse_m"] == pytest.approx(own["ate_rmse_m"], abs=1e-4)
+
+
+def test_withheld_frames_are_never_mapped(completed):
+    withheld = set(json.loads((completed[2] / "manifest.json").read_text())["withheld_frames"])
+    with np.load(completed[2] / "final_gaussians.npz") as data:
+        assert withheld and not withheld & set(np.unique(data["anchor"]).tolist())
+
+
+def test_backend_never_reads_ground_truth(completed, sequence_path, tmp_path, monkeypatch):
+    """Both passes must work, with identical results, when no reference data exists."""
+    from amari.backend.pipeline import run_backend
+    from amari.frontend import pipeline
+
+    blind = tmp_path / sequence_path.name
+    shutil.copytree(sequence_path, blind)
+    shutil.rmtree(blind / "depth")
+    (blind / "depth.txt").unlink()
+    (blind / "groundtruth.txt").unlink()
+    monkeypatch.setattr(pipeline, "DepthEstimator", FakeDepthNetwork)
+    config = make_config(blind, tmp_path / "runs")
+    frontend = pipeline.run_frontend(config)
+    run_backend(config, frontend)
+
+    for (_, a), (_, b) in zip(RecordReader(completed[1]), RecordReader(frontend)):
+        np.testing.assert_array_equal(a["pose"], b["pose"])
+
+
+def test_missing_sequence_is_an_input_error(tmp_path):
+    with pytest.raises(InputError, match="not a TUM sequence"):
+        TumSequence(config_from_dict({"dataset": {"path": str(tmp_path)}}).dataset)

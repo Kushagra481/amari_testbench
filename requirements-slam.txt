@@ -1,0 +1,15 @@
+# Extra dependencies of the SLAM pipeline (Linux/WSL2, Python 3.10).
+# torch and gsplat need special package indexes: see scripts/setup_env.sh.
+-r requirements.txt
+scipy>=1.11
+opencv-python-headless>=4.9
+transformers>=4.45,<5
+evo>=1.28
+lpips>=0.1.4
+scikit-image>=0.22
+psutil>=5.9
+jaxtyping
+rich
+pybind11>=2.12
+cmake>=3.24
+ninja

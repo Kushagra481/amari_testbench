@@ -1,0 +1,310 @@
+"""One Rerun recording of the complete system.
+
+Frontend and backend ran one after the other. Because both are tied to the same
+frame ids and timestamps, the recording shows them as one pipeline. The
+summary panel states that this is a replay.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import pandas as pd
+import rerun as rr
+import rerun.blueprint as rrb
+
+from .config import DatasetConfig
+from .dataset import TumSequence
+from .frontend.features import MOE, ORB
+from .records import RecordReader
+
+APPLICATION_ID = "amari_slam"
+JPEG_QUALITY = 75
+PREVIEW_SIZE = (320, 240)
+
+ORB_COLOR, MOE_COLOR = [42, 120, 214], [235, 104, 52]
+INLIER_COLOR, OUTLIER_COLOR = [27, 175, 122], [227, 73, 72]
+ESTIMATE_COLOR, REFERENCE_COLOR, PLAN_COLOR = [42, 120, 214], [140, 140, 140], [237, 161, 0]
+GOAL_COLOR, OBSTACLE_COLOR, FREE_COLOR = [232, 123, 164], [120, 110, 100], [27, 175, 122, 40]
+
+SERIES = {
+    "plots/memory/gpu_allocated_mb": ("gpu_allocated_mb", "GPU allocated [MB]", [57, 135, 229]),
+    "plots/memory/process_rss_mb": ("process_rss_mb", "CPU process [MB]", [217, 89, 38]),
+    "plots/gaussians/active": ("active_gaussians", "active", [57, 135, 229]),
+    "plots/gaussians/archived": ("archived_gaussians", "archived", [217, 89, 38]),
+    "plots/latency/render_ms": ("render_ms", "rendering [ms]", [57, 135, 229]),
+    "plots/latency/planning_ms": ("planning_ms", "planning [ms]", [217, 89, 38]),
+    "plots/latency/mapping_ms": ("mapping_ms", "mapping [ms]", [25, 158, 112]),
+    "plots/latency/frontend_ms": ("frontend_ms", "frontend [ms]", [201, 133, 0]),
+    "plots/information/log_det": ("info_log_det", "log det", [57, 135, 229]),
+}
+
+
+def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
+    """Write the recording for one frontend run and one backend run built on it."""
+    records = RecordReader(frontend)
+    manifest = json.loads((backend / "manifest.json").read_text(encoding="utf-8"))
+    timeline = pd.read_csv(backend / "timeline.csv").set_index("frame_id")
+    plans = {plan["frame_id"]: plan for plan in json.loads((backend / "plans.json").read_text(encoding="utf-8"))}
+    sequence = TumSequence(DatasetConfig(**records.manifest["config"]["dataset"]))
+
+    recording = rr.RecordingStream(APPLICATION_ID, recording_id=f"{frontend.name}/{backend.name}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    recording.save(str(output), default_blueprint=_blueprint())
+    _log_static(recording, records, manifest, backend)
+
+    start = records.frames[0]["timestamp"]
+    trajectory: list[np.ndarray] = []
+    previous: np.ndarray | None = None
+
+    for frame, arrays in records:
+        frame_id = frame["frame_id"]
+        recording.set_time("frame", sequence=frame_id)
+        recording.set_time("time", duration=frame["timestamp"] - start)
+        image = records.image(frame_id)
+        trajectory.append(arrays["pose"][:3, 3])
+
+        _log_frontend(recording, image, arrays, previous)
+        _log_pose(recording, arrays["pose"], trajectory, image)
+        _log_series(recording, timeline.loc[frame_id])
+        recording.log("status/current", rr.TextDocument(_status(frame, arrays, timeline.loc[frame_id], start)))
+
+        if frame["status"] == "predicted":
+            recording.log("status/events", rr.TextLog("tracking failed, pose predicted", level="WARN"))
+        if frame_id in manifest["withheld_frames"]:
+            _log_render(recording, backend, sequence, frame_id)
+        if frame_id in manifest["snapshots"]:
+            _log_map(recording, backend / "maps" / f"{frame_id:06d}.npz", manifest["config"]["mapping"]["region_size_m"])
+        if frame_id in plans:
+            _log_plan(recording, plans[frame_id])
+
+        previous = arrays["pixels"]
+
+    recording.flush()
+    recording.disconnect()
+    return output
+
+
+def _log_static(recording: rr.RecordingStream, records: RecordReader, manifest: dict[str, Any], backend: Path) -> None:
+    recording.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_DOWN, static=True)
+    fx, fy, cx, cy = records.intrinsics
+    width, height = PREVIEW_SIZE
+    sx, sy = width / records.size[0], height / records.size[1]
+    recording.log(
+        "world/camera/image",
+        rr.Pinhole(
+            focal_length=[fx * sx, fy * sy], principal_point=[cx * sx, cy * sy], width=width, height=height,
+            image_plane_distance=0.15,
+        ),
+        static=True,
+    )  # fmt: skip
+
+    if manifest["goal"]:
+        recording.log("world/goal", rr.Points3D([manifest["goal"]], radii=0.05, colors=GOAL_COLOR, labels="goal"),
+                      static=True)  # fmt: skip
+
+    for entity, (_, name, color) in SERIES.items():
+        recording.log(entity, rr.SeriesLines(names=name, colors=[color]), static=True)
+
+    evaluation = backend / "evaluation.json"
+
+    if evaluation.is_file():
+        _log_reference(recording, records, json.loads(evaluation.read_text(encoding="utf-8")))
+
+    recording.log(
+        "summary", rr.TextDocument(_summary(records, manifest, evaluation), media_type=rr.MediaType.MARKDOWN),
+        static=True,
+    )  # fmt: skip
+
+
+def _log_reference(recording: rr.RecordingStream, records: RecordReader, evaluation: dict[str, Any]) -> None:
+    """Overlay the ground-truth path. Offline information, hidden from the pipeline."""
+    sequence = TumSequence(DatasetConfig(**records.manifest["config"]["dataset"]))
+    positions = np.array([pose[:3, 3] for pose in sequence.reference_poses() if pose is not None])
+    transform = np.array(evaluation["trajectory_after_revision"]["reference_from_map"])
+    inverse = np.linalg.inv(transform)
+    path = positions @ inverse[:3, :3].T + inverse[:3, 3]
+    recording.log("world/reference_trajectory", rr.LineStrips3D([path], colors=REFERENCE_COLOR, radii=0.003),
+                  static=True)  # fmt: skip
+
+
+def _log_frontend(
+    recording: rr.RecordingStream, image: np.ndarray, arrays: dict[str, np.ndarray], previous: np.ndarray | None
+) -> None:
+    recording.log("frontend/image", rr.Image(image).compress(jpeg_quality=JPEG_QUALITY))
+    pixels, source = arrays["pixels"], arrays["source"]
+
+    for name, kind, color in (("orb", ORB, ORB_COLOR), ("moe", MOE, MOE_COLOR)):
+        recording.log(f"frontend/image/keypoints_{name}", rr.Points2D(pixels[source == kind], colors=color, radii=2))
+
+    if previous is None:
+        return
+
+    # A match is drawn as the motion of the feature since the previous frame.
+    matches, inliers = arrays["matches"], arrays["match_inliers"]
+    segments = np.stack([previous[matches[:, 0]], pixels[matches[:, 1]]], axis=1)
+
+    for name, rows, color in (("inliers", inliers, INLIER_COLOR), ("outliers", ~inliers, OUTLIER_COLOR)):
+        recording.log(f"frontend/image/matches_{name}", rr.LineStrips2D(segments[rows], colors=color, radii=0.7))
+
+
+def _log_pose(recording: rr.RecordingStream, pose: np.ndarray, trajectory: list[np.ndarray], image: np.ndarray) -> None:
+    recording.log("world/camera", rr.Transform3D(translation=pose[:3, 3], mat3x3=pose[:3, :3]))
+    preview = cv2.resize(image, PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
+    recording.log("world/camera/image", rr.Image(preview).compress(jpeg_quality=JPEG_QUALITY))
+    recording.log("world/current_position", rr.Points3D([pose[:3, 3]], colors=ESTIMATE_COLOR, radii=0.025))
+    recording.log("world/estimated_trajectory", rr.LineStrips3D([trajectory], colors=ESTIMATE_COLOR, radii=0.005))
+
+
+def _log_series(recording: rr.RecordingStream, row: pd.Series) -> None:
+    for entity, (column, _, _) in SERIES.items():
+        value = float(row[column])
+
+        if np.isfinite(value):
+            recording.log(entity, rr.Scalars(value))
+
+
+def _log_render(recording: rr.RecordingStream, backend: Path, sequence: TumSequence, frame_id: int) -> None:
+    """Show a withheld frame: reference, render at that time, and their difference."""
+    rendered = cv2.cvtColor(cv2.imread(str(backend / "views" / f"{frame_id:06d}_online.png")), cv2.COLOR_BGR2RGB)
+    reference = cv2.resize(sequence.clean_image(frame_id), rendered.shape[1::-1], interpolation=cv2.INTER_AREA)
+    error = np.abs(reference.astype(np.int16) - rendered).mean(axis=2)
+    heat = cv2.applyColorMap(np.clip(error * 4, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
+
+    for name, picture in (
+        ("reference", reference), ("rendered", rendered), ("error", cv2.cvtColor(heat, cv2.COLOR_BGR2RGB)),
+    ):  # fmt: skip
+        recording.log(f"rendering/{name}", rr.Image(picture).compress(jpeg_quality=JPEG_QUALITY))
+
+
+def _log_map(recording: rr.RecordingStream, path: Path, region_size: float) -> None:
+    with np.load(path) as data:
+        quaternions = data["quats"].astype(np.float32)
+        quaternions /= np.linalg.norm(quaternions, axis=1, keepdims=True)
+        recording.log(
+            "world/gaussians",
+            rr.GaussianSplats3D(
+                data["means"].astype(np.float32),
+                scales=np.exp(data["log_scales"].astype(np.float32)),
+                quaternions=quaternions[:, [1, 2, 3, 0]],  # Rerun wants (x, y, z, w).
+                colors=np.column_stack([data["colors"], data["opacity"]]),
+            ),
+        )
+        # Orange regions are on the GPU, grey ones are archived in CPU memory.
+        centers = data["region_centers"]
+        active = data["region_active"] > 0
+
+        if len(centers):
+            colors = np.where(active[:, None], MOE_COLOR, REFERENCE_COLOR)
+            recording.log(
+                "world/regions",
+                rr.Boxes3D(
+                    centers=centers, half_sizes=np.full((len(centers), 3), region_size / 2), colors=colors,
+                    radii=0.002, fill_mode="majorwireframe",
+                ),
+            )  # fmt: skip
+
+        recording.log("navigation/occupied", rr.Points3D(data["occupied"], colors=OBSTACLE_COLOR, radii=0.035))
+        recording.log("navigation/free", rr.Points3D(data["free"], colors=FREE_COLOR, radii=0.008))
+
+
+def _log_plan(recording: rr.RecordingStream, plan: dict[str, Any]) -> None:
+    found = plan["status"] == "ok"
+    strips = [plan["path"]] if found else []
+
+    for entity in ("world/planned_path", "navigation/planned_path"):
+        recording.log(entity, rr.LineStrips3D(strips, colors=PLAN_COLOR, radii=0.012))
+
+    text = f"plan ({plan['reason']}): "
+    text += f"{plan['length_m']:.2f} m, {plan['planning_ms']:.0f} ms" if found else "no path"
+    recording.log("status/events", rr.TextLog(text, level="INFO" if found else "WARN"))
+
+
+def _status(frame: dict[str, Any], arrays: dict[str, np.ndarray], row: pd.Series, start: float) -> str:
+    x, y, z = arrays["pose"][:3, 3]
+    lines = [
+        f"frame {frame['frame_id']}   t = {frame['timestamp'] - start:.2f} s   (timestamp {frame['timestamp']:.4f})",
+        f"tracking: {frame['status']}, {frame['pose_inliers']} inliers",
+        f"position: {x:.2f}, {y:.2f}, {z:.2f}",
+        f"information: rank {row['info_rank']:.0f}, condition {row['info_condition']:.0f}",
+        f"Gaussians: {row['active_gaussians']:.0f} active, {row['archived_gaussians']:.0f} archived",
+    ]
+
+    if "moe_router" in arrays:
+        from .moe.model import ROUTE_NAMES
+
+        best = int(arrays["moe_router"].argmax())
+        lines.append(f"expert: {ROUTE_NAMES[best]} ({arrays['moe_router'][best]:.0%})")
+
+    return "\n".join(lines)
+
+
+def _summary(records: RecordReader, manifest: dict[str, Any], evaluation: Path) -> str:
+    lines = [
+        f"# {records.manifest['sequence']} ({records.manifest['condition']})",
+        "This is a **replay**. The frontend processed the whole sequence first and the backend then consumed its "
+        "records in temporal order. Latencies are per stage and do not show live, concurrent operation.",
+        f"Features: {records.manifest['config']['frontend']['features']}. "
+        f"Map: {manifest['config']['mapping']['storage']}, {manifest['config']['mapping']['policy']}.",
+        "The grey path is ground truth, aligned afterwards. The pipeline never saw it.",
+    ]
+
+    if evaluation.is_file():
+        data = json.loads(evaluation.read_text(encoding="utf-8"))
+        lines += [
+            "| Metric | Value |\n|---|---|\n"
+            f"| ATE after revision | {100 * data['trajectory_after_revision']['ate_rmse_m']:.1f} cm |\n"
+            f"| PSNR | {data['rendering']['psnr_db']:.1f} dB |\n"
+            f"| LPIPS | {data['rendering']['lpips']:.3f} |\n"
+            f"| Peak GPU memory | {data['memory']['peak_gpu_mb']:.0f} MB |"
+        ]
+
+    return "\n\n".join(lines)
+
+
+def _blueprint() -> rrb.Blueprint:
+    def plot(name: str) -> rrb.TimeSeriesView:
+        return rrb.TimeSeriesView(origin=f"plots/{name}", name=name.capitalize())
+
+    return rrb.Blueprint(
+        rrb.Horizontal(
+            rrb.Vertical(
+                rrb.Spatial2DView(origin="frontend/image", name="Frontend"),
+                rrb.Horizontal(
+                    rrb.Spatial2DView(origin="rendering/reference", name="Reference"),
+                    rrb.Spatial2DView(origin="rendering/rendered", name="Rendered"),
+                    rrb.Spatial2DView(origin="rendering/error", name="Error x4"),
+                ),
+                row_shares=[3, 1],
+            ),
+            rrb.Vertical(
+                rrb.Spatial3DView(origin="world", name="Map and localization"),
+                # The camera pose and goal belong in this view too.
+                rrb.Spatial3DView(
+                    origin="/", name="Navigation",
+                    contents=["navigation/occupied", "navigation/planned_path", "world/goal",
+                              "world/current_position", "world/estimated_trajectory"],
+                ),  # fmt: skip
+                row_shares=[3, 2],
+            ),
+            rrb.Vertical(
+                rrb.Tabs(
+                    rrb.TextDocumentView(origin="status/current", name="Current frame"),
+                    rrb.TextDocumentView(origin="summary", name="Summary"),
+                    rrb.TextLogView(origin="status/events", name="Events"),
+                ),
+                plot("gaussians"),
+                plot("memory"),
+                plot("latency"),
+                plot("information"),
+                row_shares=[2, 1, 1, 1, 1],
+            ),
+            column_shares=[4, 4, 2],
+        ),
+        rrb.TimePanel(timeline="time", state="collapsed"),
+        collapse_panels=True,
+    )

@@ -9,3 +9,8 @@ __pycache__/
 /mlruns/
 /mlflow.db*
 !.gitkeep
+
+# SLAM pipeline: compiled core, checkpoints, frontend and backend records
+/src/amari/amari_core*.so
+/checkpoints/
+/runs/
