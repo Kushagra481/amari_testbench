@@ -8,8 +8,9 @@ import pandas as pd
 import pytest
 
 from amari.config import DatasetConfig, fingerprint, load_amari_config
-from amari.experiments import SUITES, _flatten, variants
+from amari.experiments import SUITES, variants
 from amari.report import write_report
+from amari.tracking import _flatten
 from amari_testbench.errors import ConfigError, InputError
 
 CONFIG = Path(__file__).resolve().parents[2] / "config" / "amari.yaml"

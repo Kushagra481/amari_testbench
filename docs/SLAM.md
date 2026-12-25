@@ -30,35 +30,23 @@ demonstrated.
 | Gaussian and spatial layer, archive, pruning | `backend/store.py` |
 | Occupancy map, A*, replanning | `backend/navigation.py` |
 | Offline metrics | `evaluation.py` |
-| Rerun, experiments and MLflow, testbench export | `viewer.py`, `experiments.py`, `export.py` |
-
-## Set up (Linux or WSL2, NVIDIA GPU)
-
-```bash
-bash scripts/setup_env.sh       # Python environment and C++ core, in ~/amari
-bash scripts/download_data.sh   # TUM sequences (1.8 GB) and network weights
-PYTHONPATH=src ~/amari/venv/bin/python -m amari.moe.train   # MoE checkpoint
-```
-
-The depth network (Depth Anything V2, metric indoor, small) is downloaded from
-Hugging Face at first use.
+| Rerun, MLflow, experiments, testbench export | `viewer.py`, `tracking.py`, `experiments.py`, `export.py` |
 
 ## Run
 
+The [README](../README.md) has the steps. In addition:
+
 ```bash
 PY=~/amari/venv/bin/python
-$PY run_slam.py run                                   # full pipeline, writes recording.rrd
 $PY run_slam.py run --set dataset.max_frames=100      # any setting can be overridden
-$PY run_slam.py suite frontend                        # also: mapping, planning
+$PY run_slam.py run --export data/input/tum_fr1_desk  # also write the testbench's input format
 $PY -m pytest tests/slam
 ```
 
 Results go to `~/amari/runs` (`runs_dir`). Directory names contain a hash of the
-settings, so existing runs are reused; `--force` repeats them. Open a recording
-with `rerun recording.rrd`, and MLflow with
-`mlflow ui --backend-store-uri sqlite:///$HOME/amari/runs/mlflow.db`.
-
-`run --export DIR` writes the input format of `run_evaluation.py`.
+settings and the code, so existing runs are reused; `--force` repeats them. The
+depth network (Depth Anything V2, metric indoor, small) is downloaded from
+Hugging Face at first use.
 
 ## Configuration
 

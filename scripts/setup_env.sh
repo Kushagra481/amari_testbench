@@ -9,6 +9,15 @@ AMARI_HOME="${AMARI_HOME:-$HOME/amari}"
 export VIRTUAL_ENV="$AMARI_HOME/venv"
 PY="$VIRTUAL_ENV/bin/python"
 
+export PATH="$HOME/.local/bin:$PATH"  # Where the uv installer puts it.
+
+for tool in uv g++ nvidia-smi; do
+    command -v "$tool" > /dev/null || {
+        echo "error: '$tool' not found. uv: https://docs.astral.sh/uv/  g++: sudo apt install g++  nvidia-smi: NVIDIA driver" >&2
+        exit 1
+    }
+done
+
 mkdir -p "$AMARI_HOME"
 [ -x "$PY" ] || uv venv -q --python 3.10 "$VIRTUAL_ENV"
 
@@ -17,7 +26,8 @@ uv pip install -q --no-deps "gsplat==1.4.0+pt24cu124" --index-url https://docs.g
 uv pip install -q -r "$ROOT/requirements-slam.txt"
 
 # Build outside the source tree: /mnt/c is slow, and build files are disposable.
-"$VIRTUAL_ENV/bin/cmake" -S "$ROOT/cpp" -B "$AMARI_HOME/build" -G Ninja \
+# --fresh: another copy of the repository may have used the same directory.
+"$VIRTUAL_ENV/bin/cmake" --fresh -S "$ROOT/cpp" -B "$AMARI_HOME/build" -G Ninja \
     -DCMAKE_MAKE_PROGRAM="$VIRTUAL_ENV/bin/ninja" -DPython_EXECUTABLE="$PY" \
     -Dpybind11_DIR="$("$PY" -m pybind11 --cmakedir)"
 "$VIRTUAL_ENV/bin/cmake" --build "$AMARI_HOME/build"

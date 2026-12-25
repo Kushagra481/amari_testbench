@@ -185,6 +185,46 @@ def test_export_is_scored_by_the_testbench(completed, tmp_path):
     assert result.metrics.values["tracking/ate_rmse_m"] == pytest.approx(own["ate_rmse_m"], abs=1e-4)
 
 
+def test_runs_are_tracked_completely_and_once(completed):
+    import mlflow
+
+    from amari.evaluation import evaluate_backend, evaluate_frontend
+    from amari.tracking import database_uri, track, web_pages
+
+    config, frontend, backend = completed
+    own = evaluate_frontend(frontend)
+    evaluate_backend(backend, frontend)
+    run_id = track(config, "amari_run", "wall", frontend, backend)
+    assert track(config, "amari_run", "wall", frontend, backend) == run_id
+    assert track(config, "amari_run", "other label", frontend, backend) != run_id
+
+    client = mlflow.MlflowClient(database_uri(config))
+    run = client.get_run(run_id)
+    metrics = run.data.metrics
+    assert run.info.status == "FINISHED"
+    assert run.data.tags["sequence"] == "freiburg3_wall"
+    assert "freiburg3_wall" in run.inputs.dataset_inputs[0].dataset.name
+    assert metrics["trajectory/ate_rmse_m"] == pytest.approx(own["trajectory"]["ate_rmse_m"])
+    assert {"rendering/psnr_db", "geometry/f_score_5cm", "planning/requests"} <= set(metrics)
+
+    page = f"http://host/#/experiments/{run.info.experiment_id}/runs?workflowType=machine_learning"
+    assert web_pages(config, "http://host") == {"amari_run": page}
+
+    # The passes took this long, although logging takes only a moment.
+    passes = [json.loads((path / "manifest.json").read_text())["wall_time_s"] for path in (frontend, backend)]
+    assert (run.info.end_time - run.info.start_time) / 1000 == pytest.approx(sum(passes), abs=0.01)
+
+    # Curves cover every frame, and agree with the final value.
+    errors = client.get_metric_history(run_id, "per_frame/position_error_m")
+    assert [point.step for point in errors] == list(range(FRAMES))
+    rmse = np.sqrt(np.mean([point.value**2 for point in errors]))
+    assert rmse == pytest.approx(own["trajectory"]["ate_rmse_m"], rel=1e-6)
+    assert {"per_frame/pose_inliers", "per_frame/active_gaussians", "per_frame/gpu_allocated_mb"} <= set(metrics)
+
+    artifacts = {item.path for item in client.list_artifacts(run_id)}
+    assert {"config.json", "per_frame.csv", "frontend", "backend", "renders"} <= artifacts
+
+
 def test_withheld_frames_are_never_mapped(completed):
     withheld = set(json.loads((completed[2] / "manifest.json").read_text())["withheld_frames"])
     with np.load(completed[2] / "final_gaussians.npz") as data:

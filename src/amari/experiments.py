@@ -9,14 +9,8 @@ Each suite changes one thing relative to the base configuration:
 
 from __future__ import annotations
 
-import json
-import os
-from dataclasses import asdict
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
-
-# MLflow otherwise contacts its telemetry endpoint. Must be set before the import.
-os.environ.setdefault("MLFLOW_DISABLE_TELEMETRY", "true")
 
 import pandas as pd
 
@@ -24,6 +18,7 @@ from .backend.pipeline import run_backend
 from .config import CONDITIONS, FEATURE_MODES, AmariConfig, load_amari_config
 from .evaluation import evaluate_backend, evaluate_frontend
 from .frontend.pipeline import run_frontend
+from .tracking import final_metrics, track
 
 SUITES = ("frontend", "mapping", "planning")
 
@@ -77,82 +72,18 @@ def run_suite(config_path: Path, suite: str, overrides: list[str], force: bool =
 def run_variant(config: AmariConfig, suite: str, label: str, force: bool = False) -> dict[str, float]:
     """Run one configuration as far as the suite needs it, and return flat metrics."""
     frontend = run_frontend(config, force and suite == "frontend")
-    metrics = _evaluated(frontend, lambda: evaluate_frontend(frontend))
-    directories = [frontend]
+    _evaluated(frontend, lambda: evaluate_frontend(frontend))
+    backend = None
 
     if suite != "frontend":
         backend = run_backend(config, frontend, label, force)
-        metrics = {**_only_online_tracking(metrics), **_evaluated(backend, lambda: evaluate_backend(backend, frontend))}
-        directories.append(backend)
+        _evaluated(backend, lambda: evaluate_backend(backend, frontend))
 
-    flat = _flatten(metrics)
-    _track(config, suite, label, flat, directories)
-    return flat
+    track(config, f"amari_{suite}", label, frontend, backend)
+    return final_metrics(frontend, backend)
 
 
-def _evaluated(directory: Path, evaluate) -> dict[str, Any]:
+def _evaluated(directory: Path, evaluate: Callable[[], object]) -> None:
     """Reuse a stored evaluation. It is deleted with its run whenever that is redone."""
-    path = directory / "evaluation.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else evaluate()
-
-
-def _only_online_tracking(metrics: dict[str, Any]) -> dict[str, Any]:
-    return {"trajectory": metrics["trajectory"]}
-
-
-def _flatten(values: dict[str, Any], prefix: str = "") -> dict[str, float]:
-    flat: dict[str, float] = {}
-
-    for key, value in values.items():
-        name = f"{prefix}{key}"
-
-        if isinstance(value, dict):
-            flat.update(_flatten(value, f"{name}/"))
-        elif isinstance(value, (int, float)):
-            flat[name] = float(value)
-
-    return flat
-
-
-def _track(config: AmariConfig, suite: str, label: str, metrics: dict[str, float], directories: list[Path]) -> None:
-    """Log one run to MLflow. The database lives next to the runs."""
-    import mlflow
-
-    root = Path(config.runs_dir).expanduser()
-    mlflow.set_tracking_uri(f"sqlite:///{root / 'mlflow.db'}")
-    name = f"amari_{suite}"
-
-    if mlflow.get_experiment_by_name(name) is None:
-        mlflow.create_experiment(name, artifact_location=(root / "mlartifacts" / name).as_uri())
-
-    mlflow.set_experiment(name)
-    manifest = json.loads((directories[0] / "manifest.json").read_text(encoding="utf-8"))
-
-    with mlflow.start_run(run_name=label):
-        mlflow.log_params(
-            {
-                **_text_leaves(asdict(config)),
-                "sequence": manifest["sequence"],
-                "frontend_run": directories[0].name,
-                "moe_sha256": manifest["models"]["moe_sha256"] or "none",
-                "depth_revision": manifest["models"]["depth_revision"] or "unknown",
-            }
-        )
-        # MLflow rejects NaN in its SQL store; a missing metric says the same.
-        mlflow.log_metrics({key: value for key, value in metrics.items() if value == value})
-        mlflow.log_dict(asdict(config), "config.json")
-
-        for directory in directories:
-            for file in ("evaluation.json", "plans.json", "timeline.csv"):
-                if (directory / file).is_file():
-                    mlflow.log_artifact(str(directory / file), directory.parent.name)
-
-
-def _text_leaves(values: dict[str, Any], prefix: str = "") -> dict[str, str]:
-    leaves: dict[str, str] = {}
-
-    for key, value in values.items():
-        name = f"{prefix}{key}"
-        leaves.update(_text_leaves(value, f"{name}.") if isinstance(value, dict) else {name: str(value)})
-
-    return leaves
+    if not (directory / "evaluation.json").is_file():
+        evaluate()

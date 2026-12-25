@@ -14,3 +14,4 @@ __pycache__/
 /src/amari/amari_core*.so
 /checkpoints/
 /runs/
+/data/input/tum_*/

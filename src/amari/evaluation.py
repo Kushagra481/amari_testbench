@@ -31,6 +31,7 @@ REFERENCE_STEP = 10  # Every n-th frame contributes to the reference geometry.
 REFERENCE_VOXEL_M = 0.02
 REFERENCE_RANGE_M = 4.0  # Kinect depth is unreliable beyond that.
 GEOMETRY_THRESHOLD_M = 0.05
+MAX_TIME_DIFFERENCE_S = 0.02  # Between a frame and its reference pose.
 
 
 def evaluate_trajectory(sequence: TumSequence, timestamps: np.ndarray, poses: np.ndarray) -> dict[str, Any]:
@@ -41,7 +42,7 @@ def evaluate_trajectory(sequence: TumSequence, timestamps: np.ndarray, poses: np
     rows = sequence.reference_trajectory()
     reference = PoseTrajectory3D(rows[:, 1:4], rows[:, [7, 4, 5, 6]], rows[:, 0])
     estimate = PoseTrajectory3D(poses_se3=list(poses), timestamps=np.asarray(timestamps))
-    reference, estimate = sync.associate_trajectories(reference, estimate, max_diff=0.02)
+    reference, estimate = sync.associate_trajectories(reference, estimate, max_diff=MAX_TIME_DIFFERENCE_S)
 
     rigid = copy.deepcopy(estimate)
     rigid.align(reference)
@@ -73,6 +74,18 @@ def evaluate_trajectory(sequence: TumSequence, timestamps: np.ndarray, poses: np
         "associated_poses": int(estimate.num_poses),
         "reference_from_map": transform.tolist(),
     }
+
+
+def position_errors(
+    sequence: TumSequence, timestamps: np.ndarray, positions: np.ndarray, reference_from_map: np.ndarray
+) -> np.ndarray:
+    """Distance to the reference position per frame, NaN where there is no reference."""
+    rows = sequence.reference_trajectory()
+    after = np.clip(np.searchsorted(rows[:, 0], timestamps), 1, len(rows) - 1)
+    nearest = after - (timestamps - rows[after - 1, 0] < rows[after, 0] - timestamps)
+    aligned = positions @ reference_from_map[:3, :3].T + reference_from_map[:3, 3]
+    errors = np.linalg.norm(aligned - rows[nearest, 1:4], axis=1)
+    return np.where(np.abs(rows[nearest, 0] - timestamps) <= MAX_TIME_DIFFERENCE_S, errors, np.nan)
 
 
 def evaluate_frontend(directory: Path) -> dict[str, Any]:
