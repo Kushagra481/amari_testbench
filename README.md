@@ -3,21 +3,8 @@
 Evaluates memory-management policies for Gaussian SLAM. It reads files exported by a SLAM system, computes
 tracking, reconstruction, memory, runtime and information metrics, and compares policies on the same sequence.
 
-The testbench itself does **not** implement SLAM or any pruning policy. Policies are labels attached to exported runs:
+It does **not** implement SLAM or any pruning policy. Policies are labels attached to exported runs:
 `no_pruning`, `fifo`, `opacity`, `geometry_based`, `information_aware`.
-
-This repository also contains the **Amari SLAM pipeline** itself (`src/amari`,
-`run_slam.py`): see [docs/SLAM.md](docs/SLAM.md) for setup and design and
-[docs/RESULTS.md](docs/RESULTS.md) for measured results. The rest of this page
-is about the evaluation testbench, which scores exported runs of any system.
-
-![Amari SLAM replay in Rerun: features, Gaussian map, navigation map, renders and diagnostics](docs/media/amari_slam.gif)
-
-*The full TUM `freiburg1_desk` run (613 frames) in Rerun, at twice camera speed.
-Blue is the estimated trajectory, orange the planned path, gray the ground
-truth (shown for comparison only). This is a replay: frontend and backend ran
-one after the other, slower than real time. Images from the
-[TUM RGB-D dataset](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), CC BY 4.0.*
 
 ## Setup
 
