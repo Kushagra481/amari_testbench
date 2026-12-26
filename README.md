@@ -21,8 +21,8 @@ finished run is part of this branch. On Windows, use **PowerShell**, not WSL.
 **1. Get this branch** (about 150 MB)
 
 ```powershell
-git clone --depth 1 --branch amari-demo https://github.com/Kushagra481/amari_testbench.git
-cd amari_testbench
+git clone --depth 1 --branch amari-demo https://github.com/Kushagra481/amari_testbench.git amari-demo
+cd amari-demo
 ```
 
 **2. Play the run**
@@ -60,6 +60,8 @@ The demo is a replay of a run that was computed earlier; it computes nothing its
 | Problem | Solution |
 | --- | --- |
 | `the Rerun window does not start under WSL2` | Run the command in PowerShell |
+| `destination path ... already exists` | You have a folder of that name. Use another name at the end of the `git clone` line, and in `cd` |
+| `Failed to spawn: demo.py` | You are in another folder or branch. `cd` into the folder from step 1 |
 | `uv` is not recognized | Install it with `winget install astral-sh.uv`, then open a new PowerShell window |
 | The window closes with a graphics error | Update the graphics driver |
 
