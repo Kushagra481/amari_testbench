@@ -4,6 +4,9 @@ This is the only module, apart from the viewer's optional reference overlay,
 that reads reference poses or sensor depth. It runs after both passes and
 writes ``evaluation.json`` next to their outputs.
 
+Names end in their unit. Image quality ("rendering") and depth ("depth") are kept
+apart: a map can look right with wrong geometry, and the reverse.
+
 A monocular system has no measured scale. Trajectories are therefore aligned
 with a similarity transform. The estimated scale factor is always reported next
 to the errors, together with the error of a rigid alignment without scaling.
@@ -32,11 +35,17 @@ REFERENCE_VOXEL_M = 0.02
 REFERENCE_RANGE_M = 4.0  # Kinect depth is unreliable beyond that.
 GEOMETRY_THRESHOLD_M = 0.05
 MAX_TIME_DIFFERENCE_S = 0.02  # Between a frame and its reference pose.
+RPE_FRAMES = 30  # One second at 30 Hz: long enough to show drift, not just jitter.
+MIN_ALPHA = 0.5  # Rendered depth counts only where the map covers the pixel.
+
+# Stored with every evaluation. Increase it when metrics change, so that stored
+# evaluations are repeated.
+EVALUATION_VERSION = "2"
 
 
-def evaluate_trajectory(sequence: TumSequence, timestamps: np.ndarray, poses: np.ndarray) -> dict[str, Any]:
-    """ATE and RPE of camera-to-world poses, computed with evo."""
-    from evo.core import metrics, sync
+def _aligned(sequence: TumSequence, timestamps: np.ndarray, poses: np.ndarray):
+    """Associate and align an estimate. Returns (reference, estimate, rigid estimate, similarity)."""
+    from evo.core import sync
     from evo.core.trajectory import PoseTrajectory3D
 
     rows = sequence.reference_trajectory()
@@ -46,18 +55,30 @@ def evaluate_trajectory(sequence: TumSequence, timestamps: np.ndarray, poses: np
 
     rigid = copy.deepcopy(estimate)
     rigid.align(reference)
-    rotation, translation, scale = estimate.align(reference, correct_scale=True)
+    return reference, estimate, rigid, estimate.align(reference, correct_scale=True)
 
-    def ape(trajectory: PoseTrajectory3D) -> metrics.APE:
+
+def _relative_error(reference, estimate, relation):
+    from evo.core import metrics
+
+    result = metrics.RPE(relation, delta=RPE_FRAMES, delta_unit=metrics.Unit.frames, all_pairs=True)
+    result.process_data((reference, estimate))
+    return result
+
+
+def evaluate_trajectory(sequence: TumSequence, timestamps: np.ndarray, poses: np.ndarray) -> dict[str, Any]:
+    """ATE and RPE of camera-to-world poses, computed with evo."""
+    from evo.core import metrics
+
+    reference, estimate, rigid, (rotation, translation, scale) = _aligned(sequence, timestamps, poses)
+
+    def ape(trajectory) -> metrics.APE:
         result = metrics.APE(metrics.PoseRelation.translation_part)
         result.process_data((reference, trajectory))
         return result
 
     def rpe(relation: metrics.PoseRelation) -> float:
-        # One second at 30 Hz: long enough to show drift, not just jitter.
-        result = metrics.RPE(relation, delta=30, delta_unit=metrics.Unit.frames, all_pairs=True)
-        result.process_data((reference, estimate))
-        return float(result.get_statistic(metrics.StatisticsType.rmse))
+        return float(_relative_error(reference, estimate, relation).get_statistic(metrics.StatisticsType.rmse))
 
     similarity = ape(estimate)
     transform = np.eye(4)
@@ -74,6 +95,21 @@ def evaluate_trajectory(sequence: TumSequence, timestamps: np.ndarray, poses: np
         "associated_poses": int(estimate.num_poses),
         "reference_from_map": transform.tolist(),
     }
+
+
+def relative_errors(sequence: TumSequence, timestamps: np.ndarray, poses: np.ndarray) -> pd.DataFrame:
+    """Drift over the second before each frame. NaN where no such pair exists."""
+    from evo.core import metrics
+
+    reference, estimate, _, _ = _aligned(sequence, timestamps, poses)
+    rows = np.searchsorted(timestamps, estimate.timestamps)
+    table = pd.DataFrame(np.nan, index=range(len(timestamps)), columns=["rpe_translation_m", "rpe_rotation_deg"])
+
+    for name, relation in zip(table, (metrics.PoseRelation.translation_part, metrics.PoseRelation.rotation_angle_deg)):
+        result = _relative_error(reference, estimate, relation)
+        table.loc[rows[result.delta_ids], name] = result.error
+
+    return table
 
 
 def position_errors(
@@ -94,12 +130,13 @@ def evaluate_frontend(directory: Path) -> dict[str, Any]:
     sequence = _sequence(records)
     summary = pd.DataFrame(records.frames)
     poses, matches, inliers, supporters = [], 0, 0, {"orb": 0, "moe": 0}
-    router = []
+    router, residuals = [], []
 
     for _, arrays in records:
         poses.append(arrays["pose"])
         matches += len(arrays["matches"])
         inliers += int(arrays["match_inliers"].sum())
+        residuals.append(arrays["reprojection_errors"][arrays["pose_inliers"]])
 
         for index, name in enumerate(supporters):
             supporters[name] += int((arrays["pose_inliers"] & (arrays["source"] == index)).sum())
@@ -111,18 +148,16 @@ def evaluate_frontend(directory: Path) -> dict[str, Any]:
         "trajectory": evaluate_trajectory(sequence, summary["timestamp"].to_numpy(), np.array(poses)),
         "tracking": {
             "frames": len(records),
-            "tracked_fraction": float((summary["status"] != "predicted").mean()),
+            **tracking_statistics(summary["status"]),
             "keyframes": int(summary["is_keyframe"].sum()),
             "match_inlier_ratio": inliers / max(matches, 1),
             "mean_pose_inliers": float(summary["pose_inliers"].mean()),
             "mean_orb_pose_inliers": supporters["orb"] / len(records),
             "mean_moe_pose_inliers": supporters["moe"] / len(records),
         },
-        "runtime": {
-            **{f"mean_{key}": value for key, value in records.manifest["mean_timings_ms"].items()},
-            "peak_gpu_mb": records.manifest["peak_gpu_mb"],
-            "wall_time_s": records.manifest["wall_time_s"],
-        },
+        "reprojection": reprojection_statistics(np.concatenate(residuals)),
+        "runtime": {f"mean_{key}": value for key, value in records.manifest["mean_timings_ms"].items()},
+        "performance": performance(len(records), records.manifest["wall_time_s"]),
     }
 
     if router:
@@ -135,8 +170,62 @@ def evaluate_frontend(directory: Path) -> dict[str, Any]:
     return _write(directory, result)
 
 
+def tracking_statistics(status: pd.Series) -> dict[str, float]:
+    """Success rate, and how often tracking was lost and resumed.
+
+    A loss is an uninterrupted series of frames whose pose could only be
+    predicted. It is recovered when a later frame is tracked again. The tracker
+    does that by continuing from the predicted pose; it does not relocalize.
+    """
+    lost = (status == "predicted").to_numpy()
+    changes = np.diff(np.concatenate([[False], lost]).astype(int))
+
+    return {
+        "tracked_fraction": float((~lost).mean()),
+        "losses": int((changes == 1).sum()),
+        "recoveries": int((changes == -1).sum()),
+    }
+
+
+def reprojection_statistics(residuals: np.ndarray) -> dict[str, float]:
+    """Distance in pixels between features and their projected landmarks.
+
+    Only for the inliers of the pose. Their error is limited by the inlier
+    threshold, so it measures precision and does not reveal failures.
+    """
+    if not len(residuals):
+        return {name: float("nan") for name in ("rmse_px", "mean_px", "median_px", "p95_px")}
+
+    return {
+        "rmse_px": float(np.sqrt(np.mean(np.square(residuals, dtype=np.float64)))),
+        "mean_px": float(np.mean(residuals)),
+        "median_px": float(np.median(residuals)),
+        "p95_px": float(np.percentile(residuals, 95)),
+    }
+
+
+def performance(frames: int, frontend_s: float, backend_s: float | None = None) -> dict[str, float]:
+    """Execution times, and offline throughput: frames divided by computing time.
+
+    The passes run one after the other, so end to end is their sum. Loading the
+    networks, evaluation and visualization are not included.
+    """
+    result = {"frontend_time_s": frontend_s, "frontend_offline_fps": frames / frontend_s}
+
+    if backend_s is not None:
+        total = frontend_s + backend_s
+        result |= {
+            "backend_time_s": backend_s,
+            "backend_offline_fps": frames / backend_s,
+            "end_to_end_time_s": total,
+            "end_to_end_offline_fps": frames / total,
+        }
+
+    return result
+
+
 def evaluate_backend(directory: Path, frontend: Path) -> dict[str, Any]:
-    """Score a backend run: rendering, geometry, memory, runtime, planning."""
+    """Score a backend run: rendering, depth, geometry, memory, runtime, planning."""
     records = RecordReader(frontend)
     sequence = _sequence(records)
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
@@ -148,34 +237,89 @@ def evaluate_backend(directory: Path, frontend: Path) -> dict[str, Any]:
 
     transform = np.array(trajectory["reference_from_map"])
     reference = cKDTree(reference_cloud(sequence, directory.parents[2] / "reference"))
-    keyframes = timeline[timeline["is_keyframe"] & ~timeline["withheld"]]
+    views = _evaluate_views(directory, sequence, manifest["withheld_frames"], trajectory["scale_factor"])
+    views.to_csv(directory / "views.csv", index=False)
+    storage = timeline["map_gpu_mb"] + timeline["map_cpu_mb"]
 
     result = {
         "trajectory_after_revision": trajectory,
-        "rendering": _evaluate_rendering(directory, sequence, manifest["withheld_frames"]),
+        "rendering": {"withheld_frames": len(views), **_summary(views, ("psnr_db", "ssim", "lpips"))},
+        "depth": _summary(views, ("rmse_m", "coverage")),
         "geometry": _evaluate_geometry(directory, transform, reference),
         "planning": _evaluate_planning(directory, manifest, transform, reference),
         "memory": {
-            "peak_gpu_mb": manifest["peak_gpu_mb"],
-            "peak_process_rss_mb": manifest["peak_process_rss_mb"],
-            "peak_map_gpu_mb": float(keyframes["map_gpu_mb"].max()),
-            "mean_map_gpu_mb": float(keyframes["map_gpu_mb"].mean()),
-            "peak_map_cpu_mb": float(timeline["map_cpu_mb"].max()),
-            "final_gaussians": manifest["gaussians"],
+            "map_final_mb": float(storage.iloc[-1]),
+            "map_peak_mb": float(storage.max()),
+            **_statistics(timeline["mapping_ms"], "map_update", "ms"),
+            **_statistics(timeline["retrieval_ms"], "map_retrieval", "ms"),
         },
-        "runtime": {
-            "mean_mapping_ms": float(timeline["mapping_ms"].mean()),
-            "mean_render_ms": float(timeline["render_ms"].mean()),
-            "wall_time_s": manifest["wall_time_s"],
-        },
-        "diagnostics": {
-            "well_constrained_fraction": float(timeline["info_well_constrained"].mean()),
-            "median_min_eigenvalue": float(timeline["info_min_eigenvalue"].median()),
-            "median_condition": float(timeline["info_condition"].median()),
-            "skipped_keyframes": int((keyframes["added"] == 0).sum()),
-        },
+        "runtime": {"mean_render_ms": float(timeline["render_ms"].mean())},
+        "performance": performance(len(records), records.manifest["wall_time_s"], manifest["wall_time_s"]),
     }
+    result |= _compare_with_unpruned(directory, manifest, result)
     return _write(directory, result)
+
+
+def is_current(directory: Path) -> bool:
+    """Whether the stored evaluation can be reused."""
+    path = directory / "evaluation.json"
+
+    if not path.is_file():
+        return False
+
+    stored = json.loads(path.read_text(encoding="utf-8"))
+
+    if stored.get("version") != EVALUATION_VERSION:
+        return False
+
+    if "memory" not in stored or "degradation" in stored:
+        return True
+
+    # The comparison is missing because the unpruned run did not exist. Does it now?
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    return not (unpruned_run(directory, manifest) / "evaluation.json").is_file()
+
+
+def unpruned_run(directory: Path, manifest: dict[str, Any]) -> Path:
+    """Directory of the run that differs only in keeping all Gaussians, in a flat map."""
+    from .backend.pipeline import CODE
+    from .config import config_from_dict, fingerprint
+
+    mapping = {**manifest["config"]["mapping"], "storage": "flat", "policy": "no_pruning", "max_gaussians": None}
+    settings = config_from_dict({"backend": {**manifest["config"], "mapping": mapping}}).backend
+    return directory.with_name(f"{manifest['label']}_{fingerprint(settings, code=CODE)}")
+
+
+def _compare_with_unpruned(directory: Path, manifest: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Compression, and what it costs. Empty if the unpruned run has not been computed."""
+    path = unpruned_run(directory, manifest)
+
+    if path == directory:
+        reference = result
+    elif (path / "evaluation.json").is_file():
+        reference = json.loads((path / "evaluation.json").read_text(encoding="utf-8"))
+    else:
+        return {}
+
+    if "map_final_mb" not in reference["memory"]:
+        return {}
+
+    def change(section: str, name: str) -> float:
+        return result[section][name] - reference[section][name]
+
+    memory = {
+        **result["memory"],
+        "compression_ratio": reference["memory"]["map_final_mb"] / max(result["memory"]["map_final_mb"], 1e-12),
+    }
+    # This run minus the unpruned one. Poses come from the frontend, which does
+    # not use the map, so the localization entries are zero by construction.
+    degradation = {
+        **{f"{name}_change": change("trajectory_after_revision", name)
+           for name in ("ate_rmse_m", "rpe_translation_m", "rpe_rotation_deg")},
+        **{f"{name}_change": change("rendering", name) for name in ("psnr_db", "ssim", "lpips")},
+        "depth_rmse_m_change": change("depth", "rmse_m"),
+    }  # fmt: skip
+    return {"memory": memory, "degradation": degradation}
 
 
 def reference_cloud(sequence: TumSequence, cache: Path) -> np.ndarray:
@@ -216,42 +360,92 @@ def _thin(points: np.ndarray) -> np.ndarray:
     return points[np.sort(first)]
 
 
-def _evaluate_rendering(directory: Path, sequence: TumSequence, frames: list[int]) -> dict[str, float]:
-    """Compare renders of withheld frames with clean images."""
+def _evaluate_views(directory: Path, sequence: TumSequence, frames: list[int], scale: float) -> pd.DataFrame:
+    """Compare renders of withheld frames with clean images and sensor depth.
+
+    One row per frame. "online" renders are made right after the frame arrives,
+    the others, without suffix, after the last frame.
+    """
     import cv2
     import lpips
     import torch
     from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 
     network = lpips.LPIPS(net="alex", verbose=False).cuda().eval()
-    result: dict[str, float] = {"withheld_frames": len(frames)}
+    rows = []
 
-    for stage in ("online", "final"):
-        psnr, dssim, perceptual = [], [], []
+    for frame_id in frames:
+        row: dict[str, float] = {"frame_id": frame_id}
+        clean, sensor = sequence.clean_image(frame_id), sequence.reference_depth(frame_id)
 
-        for frame_id in frames:
+        for stage, suffix in (("online", "_online"), ("final", "")):
             path = directory / "views" / f"{frame_id:06d}_{stage}.png"
             rendered = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
-            size = rendered.shape[1::-1]
-            target = cv2.resize(sequence.clean_image(frame_id), size, interpolation=cv2.INTER_AREA)
-            psnr.append(peak_signal_noise_ratio(target, rendered, data_range=255))
-            ssim = structural_similarity(
+            target = cv2.resize(clean, rendered.shape[1::-1], interpolation=cv2.INTER_AREA)
+            row[f"psnr_db{suffix}"] = peak_signal_noise_ratio(target, rendered, data_range=255)
+            row[f"ssim{suffix}"] = structural_similarity(
                 target, rendered, channel_axis=2, data_range=255, gaussian_weights=True, sigma=1.5,
                 use_sample_covariance=False,
             )  # fmt: skip
-            dssim.append((1 - ssim) / 2)
 
             with torch.no_grad():
                 a, b = (torch.from_numpy(x).permute(2, 0, 1)[None].cuda() / 127.5 - 1 for x in (target, rendered))
-                perceptual.append(float(network(a, b)))
+                row[f"lpips{suffix}"] = float(network(a, b))
 
-        # "online" renders right after the frame arrives, "final" after the last one.
-        suffix = "" if stage == "final" else "_online"
-        result[f"psnr_db{suffix}"] = float(np.mean(psnr))
-        result[f"dssim{suffix}"] = float(np.mean(dssim))
-        result[f"lpips{suffix}"] = float(np.mean(perceptual))
+            with np.load(path.with_suffix(".npz")) as data:
+                errors = depth_error(data["depth"], data["alpha"], sensor, scale)
+
+            row[f"rmse_m{suffix}"], row[f"coverage{suffix}"] = errors
+
+        rows.append(row)
+
+    names = [f"{name}{suffix}" for suffix in ("_online", "") for name in ("psnr_db", "ssim", "lpips", "rmse_m", "coverage")]
+    return pd.DataFrame(rows, columns=["frame_id", *names])
+
+
+def depth_error(depth: np.ndarray, alpha: np.ndarray, sensor: np.ndarray | None, scale: float) -> tuple[float, float]:
+    """RMSE of rendered depth against the sensor in metres, and the share of pixels compared.
+
+    The one scale factor of the trajectory is applied. Fitting a scale per image
+    would hide errors of the map.
+    """
+    import cv2
+
+    if sensor is None:
+        return float("nan"), float("nan")
+
+    sensor = cv2.resize(sensor, depth.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    measured = (sensor > 0.3) & (sensor < REFERENCE_RANGE_M)
+    compared = measured & (alpha > MIN_ALPHA)
+
+    if not compared.any():
+        return float("nan"), 0.0
+
+    difference = scale * depth[compared].astype(np.float64) - sensor[compared]
+    return float(np.sqrt(np.mean(difference**2))), float(compared.sum() / measured.sum())
+
+
+def _summary(views: pd.DataFrame, names: tuple[str, ...]) -> dict[str, float]:
+    """Mean over the withheld frames, plus the median and the worst tenth of the final renders."""
+    result = {f"{name}{suffix}": float(views[f"{name}{suffix}"].mean()) for name in names for suffix in ("", "_online")}
+
+    for name in names:
+        worst = 90 if name in ("lpips", "rmse_m") else 10
+        values = views[name].dropna()
+        result[f"{name}_median"] = float(values.median())
+        result[f"{name}_p{worst}"] = float(np.percentile(values, worst)) if len(values) else float("nan")
 
     return result
+
+
+def _statistics(values: pd.Series, name: str, unit: str) -> dict[str, float]:
+    """Mean, median and 95th percentile, NaN if nothing was measured."""
+    values = values.dropna()
+    return {
+        f"{name}_mean_{unit}": float(values.mean()),
+        f"{name}_median_{unit}": float(values.median()),
+        f"{name}_p95_{unit}": float(np.percentile(values, 95)) if len(values) else float("nan"),
+    }
 
 
 def _evaluate_geometry(directory: Path, transform: np.ndarray, reference: cKDTree) -> dict[str, float]:
@@ -316,5 +510,6 @@ def _sequence(records: RecordReader) -> TumSequence:
 
 
 def _write(directory: Path, result: dict[str, Any]) -> dict[str, Any]:
+    result = {"version": EVALUATION_VERSION, **result}
     (directory / "evaluation.json").write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     return result

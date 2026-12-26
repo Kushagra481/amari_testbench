@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from amari.config import DatasetConfig, fingerprint, load_amari_config
-from amari.experiments import SUITES, variants
+from amari.experiments import BUDGETS, SUITES, baseline_of, variants
 from amari.report import write_report
 from amari.tracking import _flatten
 from amari_testbench.errors import ConfigError, InputError
@@ -26,6 +26,22 @@ def test_pruning_policies_share_one_budget():
     policies = [load_amari_config(CONFIG, c).backend.mapping for c in variants("mapping").values()]
     budgets = {mapping.max_gaussians for mapping in policies if mapping.policy != "no_pruning"}
     assert len(budgets) == 1 and None not in budgets
+
+
+def test_budget_labels_state_the_storage():
+    torch = pytest.importorskip("torch")
+    from amari.backend.store import _bytes, _empty
+
+    block = {key: torch.zeros((1, *value.shape[1:]), dtype=value.dtype) for key, value in _empty("cpu").items()}
+
+    for label, budget in BUDGETS.items():
+        assert label == f"{budget * _bytes(block) / 2**20:.1f}MB"
+
+
+@pytest.mark.parametrize("suite", SUITES)
+def test_baseline_runs_before_the_variants_compared_with_it(suite):
+    labels = list(variants(suite))
+    assert all(labels.index(baseline_of(suite, label)) <= labels.index(label) for label in labels)
 
 
 def test_overrides_are_typed_and_checked():

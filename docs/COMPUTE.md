@@ -56,7 +56,9 @@ PYTHONPATH=src ~/amari/venv/bin/python -m amari.moe.train
 ```bash
 ~/amari/venv/bin/python run_slam.py suite frontend    # ORB, MoE and both, in five conditions
 ~/amari/venv/bin/python run_slam.py suite mapping     # storage and pruning policies
+~/amari/venv/bin/python run_slam.py suite budget      # pruning at four memory budgets
 ~/amari/venv/bin/python run_slam.py suite planning    # static and incremental map
+~/amari/venv/bin/python run_slam.py suite robustness  # both passes in five conditions
 ~/amari/venv/bin/python run_slam.py report            # writes docs/RESULTS.md
 ```
 
@@ -98,14 +100,14 @@ order, and at each image knows only what the frontend knew at that moment:
 
 1. Check how reliable the position is (Fisher information). Unreliable keyframes add nothing to the map.
 2. For each keyframe, add 3D Gaussians where the map is still empty, and optimize them until the map looks like the
-   recent images. Above 40,000 Gaussians, remove the least useful ones. Move parts that are out of view from GPU to CPU
+   recent images. Above the memory budget of 3.1 MB, remove the least useful ones. Move parts that are out of view from GPU to CPU
    memory.
 3. Update a separate map of free and occupied space, in cells of 8 cm.
 4. Plan a path with A* from the camera to the goal, which is the starting point. Plan again when the camera is more than
    25 cm off the path, or when a new obstacle blocks it.
 5. Keep every tenth image out of the map, and render it from the map instead. That shows how good the map is.
 
-The terminal shows `backend: frame 100/613, ... Gaussians`.
+The terminal shows `backend: frame 100/613, map ... MB`.
 
 The two passes never run at the same time, so a laptop GPU is enough.
 
@@ -119,7 +121,7 @@ backend. The most important ones:
 | `psnr_db` | How closely renders match the real images | higher |
 | `f_score_5cm` | How correct and complete the 3D shape is, within 5 cm (0 to 1) | higher |
 | `latency_mean_ms` | Time to plan one path | lower |
-| `peak_gpu_mb` | Most GPU memory used | lower |
+| `map_final_mb` | Size of the finished map | lower |
 
 **4. MLflow.** Settings and results are stored in `~/amari/runs/mlflow.db`, so that runs can be compared later.
 
@@ -141,7 +143,8 @@ directory also holds `recording.rrd`, which contains the complete replay.
 
 - `python -m amari.moe.train` trains the MoE network on `freiburg3` and writes it to `checkpoints/`.
 - `run_slam.py suite ...` repeats steps 1 to 4 for each variant that is compared, without the viewer, and prints a
-  table. The `frontend` suite runs only the frontend, in 15 variants, so it takes the longest.
+  table. The `frontend` suite runs only the frontend, in 15 variants, so it takes the longest. All five together take
+  more than an hour. [METRICS.md](METRICS.md) defines what is measured.
 - `run_slam.py report` writes the tables of the finished suites to `docs/RESULTS.md`. It computes nothing new.
 - `run_slam.py mlflow` starts a local web page with all tracked runs.
 
@@ -149,11 +152,12 @@ directory also holds `recording.rrd`, which contains the complete replay.
 
 | Where | What |
 | --- | --- |
-| Experiments | `amari_run` for single runs; `amari_frontend`, `amari_mapping`, `amari_planning` for the suites |
+| Experiments | `amari_run` for single runs; `amari_frontend`, `amari_mapping`, `amari_budget`, `amari_planning`, `amari_robustness` for the suites |
 | Dataset, tags | TUM sequence, condition, features, pruning policy, directories of the stored run |
 | Parameters | Every setting, and the hashes of the network weights |
 | Metrics | Final scores, such as `trajectory/ate_rmse_m` and `rendering/psnr_db` |
-| Metrics `per_frame/...` | One curve per measurement: position error, inliers, Gaussians, memory, latency, information |
+| Metrics `per_frame/...` | One curve per measurement: position error, drift, reprojection error, image and depth scores, map size, latencies |
+| Metrics `statistics/...`, `vs_baseline/...` | Mean, median and 95th percentile of those curves; difference from the baseline |
 | Artifacts | Configuration, evaluation, per-frame table, plans, sample renders |
 
 Each stored run appears once, with the time and duration of its computation. The database is `~/amari/runs/mlflow.db`.

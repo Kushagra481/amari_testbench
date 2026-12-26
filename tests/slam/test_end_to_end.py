@@ -161,7 +161,13 @@ def test_backend_metrics_and_recording(completed):
     assert result["rendering"]["withheld_frames"] == FRAMES // 10
     assert result["rendering"]["psnr_db"] > 15
     assert result["geometry"]["accuracy_median_m"] < 0.03
-    assert result["memory"]["final_gaussians"] <= 12000
+    # 80 bytes per Gaussian, and a budget of 12,000.
+    assert 0 < result["memory"]["map_final_mb"] <= 12000 * 80 / 2**20
+    assert result["memory"]["map_update_median_ms"] > 0 and result["memory"]["map_retrieval_median_ms"] > 0
+    assert 0.5 < result["rendering"]["ssim"] <= 1
+    # The wall is 2 m away; the scale correction undoes the factor of the fake network.
+    assert result["depth"]["rmse_m"] < 0.1 and result["depth"]["coverage"] > 0.9
+    assert "degradation" not in result  # Nothing to compare with yet.
     assert result["planning"]["requests"] >= 1
 
     recording = write_recording(frontend, backend, backend / "recording.rrd")
@@ -284,10 +290,53 @@ def test_runs_are_tracked_completely_and_once(completed):
     assert [point.step for point in errors] == list(range(FRAMES))
     rmse = np.sqrt(np.mean([point.value**2 for point in errors]))
     assert rmse == pytest.approx(own["trajectory"]["ate_rmse_m"], rel=1e-6)
-    assert {"per_frame/pose_inliers", "per_frame/active_gaussians", "per_frame/gpu_allocated_mb"} <= set(metrics)
+    series = ("reprojection_rmse_px", "rpe_translation_m", "psnr_db_online", "depth_rmse_m", "map_mb", "backend_ms")
+    assert {f"per_frame/{name}" for name in series} <= set(metrics)
+    assert {f"statistics/map_mb_{name}" for name in ("mean", "median", "p95")} <= set(metrics)
+    assert "performance/end_to_end_offline_fps" in metrics
+
+    # Drift per frame agrees with the final value as well.
+    drift = [point.value for point in client.get_metric_history(run_id, "per_frame/rpe_translation_m")]
+    assert len(drift) == FRAMES - 30
+    assert np.sqrt(np.mean(np.square(drift))) == pytest.approx(own["trajectory"]["rpe_translation_m"], rel=1e-6)
+
+    for excluded in ("gaussians", "gpu", "rss", "info_", "well_constrained", "eigenvalue"):
+        assert not [name for name in metrics if excluded in name]
 
     artifacts = {item.path for item in client.list_artifacts(run_id)}
     assert {"config.json", "per_frame.csv", "frontend", "backend", "renders"} <= artifacts
+
+
+def test_pruned_map_is_compared_with_the_unpruned_one(completed):
+    """Runs last on the shared directory, because it adds the unpruned run."""
+    from dataclasses import replace
+
+    from amari.backend.pipeline import run_backend
+    from amari.evaluation import evaluate_backend, is_current, unpruned_run
+    from amari.tracking import final_metrics, per_frame_series
+
+    config, frontend, backend = completed
+    evaluate_backend(backend, frontend)
+    assert is_current(backend)
+
+    mapping = replace(config.backend.mapping, storage="flat", policy="no_pruning", max_gaussians=None)
+    unpruned = run_backend(replace(config, backend=replace(config.backend, mapping=mapping)), frontend)
+    assert unpruned == unpruned_run(backend, json.loads((backend / "manifest.json").read_text()))
+
+    own = evaluate_backend(unpruned, frontend)
+    assert own["memory"]["compression_ratio"] == 1 and set(own["degradation"].values()) == {0.0}
+    assert np.isnan(own["memory"]["map_retrieval_median_ms"])  # A flat map retrieves nothing.
+
+    assert not is_current(backend)  # Now there is something to compare with.
+    result = evaluate_backend(backend, frontend)
+    assert is_current(backend)
+    expected = own["memory"]["map_final_mb"] / result["memory"]["map_final_mb"]
+    assert result["memory"]["compression_ratio"] == pytest.approx(expected)
+    assert result["degradation"]["ate_rmse_m_change"] == 0
+    difference = result["rendering"]["psnr_db"] - own["rendering"]["psnr_db"]
+    assert result["degradation"]["psnr_db_change"] == pytest.approx(difference)
+    assert per_frame_series(frontend, backend)["compression_ratio"].iloc[-1] == pytest.approx(expected)
+    assert final_metrics(frontend, backend)["memory/compression_ratio"] == pytest.approx(expected)
 
 
 def test_withheld_frames_are_never_mapped(completed):

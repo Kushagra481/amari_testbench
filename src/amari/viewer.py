@@ -22,6 +22,7 @@ from .config import DatasetConfig
 from .dataset import TumSequence
 from .frontend.features import MOE, ORB
 from .records import RecordReader
+from .tracking import final_metrics, per_frame_series
 
 APPLICATION_ID = "amari_slam"
 JPEG_QUALITY = 75
@@ -33,16 +34,33 @@ ESTIMATE_COLOR, REFERENCE_COLOR, PLAN_COLOR = [42, 120, 214], [140, 140, 140], [
 REPLACED_COLOR = [178, 110, 230]  # The plan that the current one replaced.
 GOAL_COLOR, OBSTACLE_COLOR, FREE_COLOR = [232, 123, 164], [120, 110, 100], [24, 100, 74]
 
-SERIES = {
-    "plots/gpu/allocated_mb": ("gpu_allocated_mb", "GPU allocated [MB]", [57, 135, 229]),
-    "plots/cpu/process_rss_mb": ("process_rss_mb", "CPU process [MB]", [217, 89, 38]),
-    "plots/gaussians/active": ("active_gaussians", "active", [57, 135, 229]),
-    "plots/gaussians/archived": ("archived_gaussians", "archived", [217, 89, 38]),
-    "plots/latency/render_ms": ("render_ms", "rendering [ms]", [57, 135, 229]),
-    "plots/latency/planning_ms": ("planning_ms", "planning [ms]", [217, 89, 38]),
-    "plots/latency/mapping_ms": ("mapping_ms", "mapping [ms]", [25, 158, 112]),
-    "plots/latency/frontend_ms": ("frontend_ms", "frontend [ms]", [201, 133, 0]),
-    "plots/information/log_det": ("info_log_det", "log det", [57, 135, 229]),
+BLUE, ORANGE, GREEN = [57, 135, 229], [217, 89, 38], [25, 158, 112]
+
+# Tab -> plots, each with a title and its curves: (column, name, color). Columns
+# are those of ``per_frame_series``. A plot without any data is left out.
+PLOTS = {
+    "Localization": {
+        "position_error": ("Position error (ATE) [m]", [("position_error_m", "position error", BLUE)]),
+        "rpe_translation": ("Drift over 1 s (RPE) [m]", [("rpe_translation_m", "RPE translation", BLUE)]),
+        "rpe_rotation": ("Drift over 1 s (RPE) [deg]", [("rpe_rotation_deg", "RPE rotation", BLUE)]),
+        "reprojection": ("Reprojection RMSE [px]", [("reprojection_rmse_px", "reprojection", BLUE)]),
+        "tracking": ("Tracking lost (1 = lost)", [("tracking_lost", "lost", ORANGE)]),
+    },
+    "Reconstruction": {
+        "psnr": ("PSNR [dB]", [("psnr_db_online", "PSNR", BLUE)]),
+        "ssim": ("SSIM", [("ssim_online", "SSIM", BLUE)]),
+        "lpips": ("LPIPS (lower is better)", [("lpips_online", "LPIPS", BLUE)]),
+        "depth": ("Depth RMSE [m]", [("depth_rmse_m_online", "depth RMSE", BLUE)]),
+    },
+    "Memory": {
+        "map": ("Map storage [MB]", [("map_mb", "map", BLUE)]),
+        "compression": ("Compression, against unpruned map", [("compression_ratio", "ratio", BLUE)]),
+        "map_time": ("Map latency [ms]", [("mapping_ms", "update", GREEN), ("retrieval_ms", "retrieval", ORANGE)]),
+    },
+    "Performance": {
+        "passes": ("Time per frame [ms]", [("frontend_ms", "frontend", BLUE), ("backend_ms", "backend", ORANGE)]),
+        "stages": ("Rendering, planning [ms]", [("render_ms", "rendering", BLUE), ("planning_ms", "planning", ORANGE)]),
+    },
 }
 
 PLAN_REASONS = {
@@ -62,15 +80,19 @@ def write_recording(frontend: Path, backend: Path, output: Path, relay: str | No
     """
     records = RecordReader(frontend)
     manifest = json.loads((backend / "manifest.json").read_text(encoding="utf-8"))
-    timeline = pd.read_csv(backend / "timeline.csv").set_index("frame_id")
+    evaluated = all((directory / "evaluation.json").is_file() for directory in (frontend, backend))
+    # Without an evaluation there is nothing to compare with the ground truth.
+    table = per_frame_series(frontend, backend) if evaluated else pd.read_csv(backend / "timeline.csv")
+    metrics = final_metrics(frontend, backend) if evaluated else {}
+    timeline = table.set_index("frame_id")
     plans = {plan["frame_id"]: plan for plan in json.loads((backend / "plans.json").read_text(encoding="utf-8"))}
     sequence = TumSequence(DatasetConfig(**records.manifest["config"]["dataset"]))
 
     recording = rr.RecordingStream(APPLICATION_ID, recording_id=f"{frontend.name}/{backend.name}")
     output.parent.mkdir(parents=True, exist_ok=True)
     sinks = [rr.FileSink(str(output))] + ([rr.GrpcSink(relay)] if relay else [])
-    recording.set_sinks(*sinks, default_blueprint=_blueprint())
-    _log_static(recording, records, manifest, backend)
+    recording.set_sinks(*sinks, default_blueprint=_blueprint(timeline.dropna(axis=1, how="all").columns, metrics))
+    _log_static(recording, records, manifest, backend, metrics)
 
     start = records.frames[0]["timestamp"]
     began = time.monotonic()
@@ -117,7 +139,10 @@ def write_recording(frontend: Path, backend: Path, output: Path, relay: str | No
     return output
 
 
-def _log_static(recording: rr.RecordingStream, records: RecordReader, manifest: dict[str, Any], backend: Path) -> None:
+def _log_static(
+    recording: rr.RecordingStream, records: RecordReader, manifest: dict[str, Any], backend: Path,
+    metrics: dict[str, float],
+) -> None:  # fmt: skip
     recording.log("world", rr.ViewCoordinates.RIGHT_HAND_Y_DOWN, static=True)
     fx, fy, cx, cy = records.intrinsics
     width, height = PREVIEW_SIZE
@@ -135,8 +160,13 @@ def _log_static(recording: rr.RecordingStream, records: RecordReader, manifest: 
         recording.log("world/goal", rr.Points3D([manifest["goal"]], radii=0.05, colors=GOAL_COLOR, labels="goal"),
                       static=True)  # fmt: skip
 
-    for entity, (_, name, color) in SERIES.items():
-        recording.log(entity, rr.SeriesLines(names=name, colors=[color]), static=True)
+    for plot, (_, curves) in _all_plots().items():
+        for column, name, color in curves:
+            recording.log(f"plots/{plot}/{column}", rr.SeriesLines(names=name, colors=[color]), static=True)
+
+    for tab, text in _tables(metrics).items():
+        document = rr.TextDocument(text, media_type=rr.MediaType.MARKDOWN)
+        recording.log(f"tables/{tab}", document, static=True)
 
     evaluation = backend / "evaluation.json"
 
@@ -144,7 +174,7 @@ def _log_static(recording: rr.RecordingStream, records: RecordReader, manifest: 
         _log_reference(recording, records, json.loads(evaluation.read_text(encoding="utf-8")))
 
     recording.log(
-        "summary", rr.TextDocument(_summary(records, manifest, evaluation), media_type=rr.MediaType.MARKDOWN),
+        "summary", rr.TextDocument(_summary(records, manifest, metrics), media_type=rr.MediaType.MARKDOWN),
         static=True,
     )  # fmt: skip
 
@@ -188,12 +218,17 @@ def _log_pose(recording: rr.RecordingStream, pose: np.ndarray, trajectory: list[
     recording.log("world/estimated_trajectory", rr.LineStrips3D([trajectory], colors=ESTIMATE_COLOR, radii=0.005))
 
 
-def _log_series(recording: rr.RecordingStream, row: pd.Series) -> None:
-    for entity, (column, _, _) in SERIES.items():
-        value = float(row[column])
+def _all_plots() -> dict[str, tuple[str, list]]:
+    return {name: plot for plots in PLOTS.values() for name, plot in plots.items()}
 
-        if np.isfinite(value):
-            recording.log(entity, rr.Scalars(value))
+
+def _log_series(recording: rr.RecordingStream, row: pd.Series) -> None:
+    for plot, (_, curves) in _all_plots().items():
+        for column, _, _ in curves:
+            value = float(row.get(column, np.nan))
+
+            if np.isfinite(value):
+                recording.log(f"plots/{plot}/{column}", rr.Scalars(value))
 
 
 def _log_render(recording: rr.RecordingStream, backend: Path, sequence: TumSequence, frame_id: int) -> None:
@@ -271,8 +306,7 @@ def _status(frame: dict[str, Any], arrays: dict[str, np.ndarray], row: pd.Series
         f"frame {frame['frame_id']}   t = {frame['timestamp'] - start:.2f} s   (timestamp {frame['timestamp']:.4f})",
         f"tracking: {frame['status']}, {frame['pose_inliers']} inliers",
         f"position: {x:.2f}, {y:.2f}, {z:.2f}",
-        f"information: rank {row['info_rank']:.0f}, condition {row['info_condition']:.0f}",
-        f"Gaussians: {row['active_gaussians']:.0f} active, {row['archived_gaussians']:.0f} archived",
+        f"map: {row['map_mb'] if 'map_mb' in row else row['map_gpu_mb'] + row['map_cpu_mb']:.2f} MB",
     ]
 
     if "moe_router" in arrays:
@@ -284,35 +318,103 @@ def _status(frame: dict[str, Any], arrays: dict[str, np.ndarray], row: pd.Series
     return "\n".join(lines)
 
 
-def _summary(records: RecordReader, manifest: dict[str, Any], evaluation: Path) -> str:
-    lines = [
-        f"# {records.manifest['sequence']} ({records.manifest['condition']})",
-        "This is a **replay**. The frontend processed the whole sequence first and the backend then consumed its "
-        "records in temporal order. Latencies are per stage and do not show live, concurrent operation.",
-        f"Features: {records.manifest['config']['frontend']['features']}. "
-        f"Map: {manifest['config']['mapping']['storage']}, {manifest['config']['mapping']['policy']}.",
-        "The grey path is ground truth, aligned afterwards. The pipeline never saw it.",
-    ]
+# Table -> rows of (metric, label, factor, format).
+TABLES = {
+    "Localization": [
+        ("trajectory/ate_rmse_m", "ATE", 100, "{:.1f} cm"),
+        ("trajectory/rpe_translation_m", "RPE, translation", 100, "{:.1f} cm/s"),
+        ("trajectory/rpe_rotation_deg", "RPE, rotation", 1, "{:.1f} °/s"),
+        ("reprojection/rmse_px", "Reprojection RMSE", 1, "{:.2f} px"),
+        ("tracking/tracked_fraction", "Frames tracked", 100, "{:.1f} %"),
+        ("tracking/losses", "Tracking losses", 1, "{:.0f}"),
+    ],
+    "Reconstruction": [
+        ("rendering/psnr_db", "PSNR", 1, "{:.1f} dB"),
+        ("rendering/ssim", "SSIM", 1, "{:.3f}"),
+        ("rendering/lpips", "LPIPS", 1, "{:.3f}"),
+        ("depth/rmse_m", "Depth RMSE", 100, "{:.1f} cm"),
+        ("depth/coverage", "Depth coverage", 100, "{:.1f} %"),
+    ],
+    "Memory": [
+        ("memory/map_final_mb", "Map storage", 1, "{:.2f} MB"),
+        ("memory/compression_ratio", "Compression", 1, "{:.1f}x"),
+        ("degradation/ate_rmse_m_change", "ATE change", 100, "{:+.2f} cm (by design)"),
+        ("degradation/rpe_translation_m_change", "RPE change", 100, "{:+.2f} cm/s (by design)"),
+        ("degradation/psnr_db_change", "PSNR change", 1, "{:+.2f} dB"),
+        ("degradation/depth_rmse_m_change", "Depth RMSE change", 100, "{:+.1f} cm"),
+    ],
+    "Performance": [
+        ("performance/frontend_time_s", "Frontend", 1, "{:.0f} s"),
+        ("performance/backend_time_s", "Backend", 1, "{:.0f} s"),
+        ("performance/end_to_end_time_s", "End to end", 1, "{:.0f} s"),
+        ("performance/end_to_end_offline_fps", "Offline throughput", 1, "{:.2f} frames/s"),
+    ],
+}
+NOTES = {
+    "Memory": "Changes are against the unpruned map. Tracking does not use the map.",
+    "Performance": "Two passes, one after the other. Not real time.",
+}
 
-    if evaluation.is_file():
-        data = json.loads(evaluation.read_text(encoding="utf-8"))
-        lines += [
-            "| Metric | Value |\n|---|---|\n"
-            f"| ATE after revision | {100 * data['trajectory_after_revision']['ate_rmse_m']:.1f} cm |\n"
-            f"| PSNR | {data['rendering']['psnr_db']:.1f} dB |\n"
-            f"| LPIPS | {data['rendering']['lpips']:.3f} |\n"
-            f"| Peak GPU memory | {data['memory']['peak_gpu_mb']:.0f} MB |"
+
+def _tables(metrics: dict[str, float]) -> dict[str, str]:
+    """One Markdown table per tab, with the metrics that were measured."""
+    tables = {}
+
+    for tab, rows in TABLES.items():
+        lines = [
+            f"| {label} | {style.format(factor * metrics[name])} |"
+            for name, label, factor, style in rows
+            if np.isfinite(metrics.get(name, np.nan))
         ]
 
+        if lines:
+            tables[tab] = "\n".join([f"| {tab} | |", "|---|---|", *lines]) + f"\n\n{NOTES.get(tab, '')}"
+
+    return tables
+
+
+def _summary(records: RecordReader, manifest: dict[str, Any], metrics: dict[str, float]) -> str:
+    condition = records.manifest["condition"]
+    weather = "recorded images" if condition == "clean" else f"synthetic {condition} rendered onto recorded images"
+    lines = [
+        f"# {records.manifest['sequence']} ({condition})",
+        "This is a **replay**. The frontend processed the whole sequence first and the backend then consumed its "
+        "records in temporal order. Latencies are per stage and do not show live, concurrent operation.",
+        f"Input: {weather}. Features: {records.manifest['config']['frontend']['features']}. "
+        f"Map: {manifest['config']['mapping']['storage']}, {manifest['config']['mapping']['policy']}.",
+        "The grey path is ground truth, aligned afterwards. The pipeline never saw it.",
+        "The plots score each withheld frame when it arrives; the tables score the final map.",
+        *_tables(metrics).values(),
+    ]
     return "\n\n".join(lines)
 
 
-def _blueprint() -> rrb.Blueprint:
-    def plot(name: str, title: str = "") -> rrb.TimeSeriesView:
-        # A title replaces the legend of a plot with a single curve.
-        legend = rrb.PlotLegend(visible=not title)
-        return rrb.TimeSeriesView(origin=f"plots/{name}", name=title or name.capitalize(), plot_legend=legend)
+def _metric_tabs(columns: list[str], tables: dict[str, str]) -> rrb.Tabs:
+    """One tab per group, holding its plots and, below them, its table."""
+    tabs = []
 
+    for tab, plots in PLOTS.items():
+        views, shares = [], []
+
+        for name, (title, curves) in plots.items():
+            if any(column in columns for column, _, _ in curves):
+                # A title replaces the legend of a plot with a single curve.
+                legend = rrb.PlotLegend(visible=len(curves) > 1)
+                views.append(rrb.TimeSeriesView(origin=f"plots/{name}", name=title, plot_legend=legend))
+                shares.append(1.0)
+
+        # The localization plots need the height. Their totals are in the summary.
+        if tab in tables and tab != "Localization":
+            views.append(rrb.TextDocumentView(origin=f"tables/{tab}", name="Whole run"))
+            shares.append(0.3 * (1 + tables[tab].count("\n")))
+
+        if views:
+            tabs.append(rrb.Vertical(*views, row_shares=shares, name=tab))
+
+    return rrb.Tabs(*tabs)
+
+
+def _blueprint(columns: list[str], metrics: dict[str, float]) -> rrb.Blueprint:
     return rrb.Blueprint(
         rrb.Horizontal(
             rrb.Vertical(
@@ -342,14 +444,10 @@ def _blueprint() -> rrb.Blueprint:
                     rrb.TextLogView(origin="status/events", name="Log"),
                 ),
                 rrb.TextDocumentView(origin="status/planner", name="Planner events"),
-                plot("gaussians"),
-                # Separate axes: the process uses far more memory than the map on the GPU.
-                rrb.Horizontal(plot("gpu", "VRAM"), plot("cpu", "RAM")),
-                plot("latency"),
-                plot("information"),
-                row_shares=[1.6, 1.2, 1, 1, 1, 1],
+                _metric_tabs(list(columns), _tables(metrics)),
+                row_shares=[1.3, 1.1, 4.6],
             ),
-            column_shares=[4, 4, 2],
+            column_shares=[4, 4, 3],
         ),
         rrb.TimePanel(timeline="time", state="collapsed"),
         collapse_panels=True,

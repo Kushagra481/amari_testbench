@@ -64,9 +64,6 @@ def export_run(frontend: Path, backend: Path, output: Path) -> Path:
             "timestamp": timeline["timestamp"],
             "tracking_ms": timeline["frontend_ms"],
             "mapping_ms": timeline["mapping_ms"],
-            "active_gaussians": timeline["active_gaussians"],
-            "archived_gaussians": timeline["archived_gaussians"],
-            "gpu_mem_mb": timeline["gpu_allocated_mb"],
             "cpu_archive_mb": timeline["map_cpu_mb"],
         }
     ).to_csv(output / "metrics.csv", index=False)

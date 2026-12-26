@@ -7,6 +7,7 @@ recent keyframes plus a few older ones.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 import cv2
@@ -57,6 +58,7 @@ class Mapper:
         self._K = torch.tensor([[fx, 0, cx + 0.5], [0, fy, cy + 0.5], [0, 0, 1]], device="cuda")
         self.store = GaussianStore(config.region_size_m, config.storage == "hierarchical")
         self.views: list[View] = []
+        self.retrieval_ms = float("nan")  # Of the latest update or render; NaN with flat storage.
         self._rng = np.random.default_rng(seed)
         self._generator = torch.Generator("cuda").manual_seed(seed)
 
@@ -95,7 +97,7 @@ class Mapper:
         replay = min(self.config.replay, len(older))
         chosen = window + [older[i] for i in self._rng.choice(len(older), replay, replace=False)] if replay else window
 
-        self.store.set_working_set([self._w2c(item) for item in chosen], self.intrinsics, self.size)
+        self._retrieve([self._w2c(item) for item in chosen])
         added, removed = self._densify(view) if densify else (0, 0)
 
         if self.store.num_active:
@@ -122,7 +124,7 @@ class Mapper:
     def render_from(self, T_wc: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Render colour (uint8), depth and opacity from a camera-to-world pose."""
         w2c = torch.as_tensor(invert(T_wc), dtype=torch.float32, device="cuda")
-        self.store.set_working_set([w2c], self.intrinsics, self.size)
+        self._retrieve([w2c])
 
         if not self.store.num_active:
             width, height = self.size
@@ -144,6 +146,17 @@ class Mapper:
 
     def _w2c(self, view: View) -> torch.Tensor:
         return torch.as_tensor(invert(view.T_wc), dtype=torch.float32, device="cuda")
+
+    def _retrieve(self, views: list[torch.Tensor]) -> None:
+        """Load the regions that the views need, and measure how long that takes."""
+        if not self.store.hierarchical:
+            return
+
+        torch.cuda.synchronize()
+        begin = time.perf_counter()
+        self.store.set_working_set(views, self.intrinsics, self.size)
+        torch.cuda.synchronize()
+        self.retrieval_ms = 1e3 * (time.perf_counter() - begin)
 
     # -- Map updates --------------------------------------------------------
 

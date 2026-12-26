@@ -29,7 +29,7 @@ demonstrated.
 | Gaussian map (gsplat) | `backend/mapper.py` |
 | Gaussian and spatial layer, archive, pruning | `backend/store.py` |
 | Occupancy map, A*, replanning | `backend/navigation.py` |
-| Offline metrics | `evaluation.py` |
+| Offline metrics, defined in [METRICS.md](METRICS.md) | `evaluation.py` |
 | Rerun, MLflow, experiments, testbench export | `viewer.py`, `live.py`, `tracking.py`, `experiments.py`, `export.py` |
 
 ## Run

@@ -12,41 +12,63 @@ import pandas as pd
 from amari_testbench.errors import InputError
 
 # suite -> (heading, columns as (metric, title, factor, format))
+LOCALIZATION = [
+    ("trajectory/ate_rmse_m", "ATE [cm]", 100, "{:.2f}"),
+    ("trajectory/rpe_translation_m", "RPE [cm/s]", 100, "{:.2f}"),
+    ("trajectory/rpe_rotation_deg", "RPE [°/s]", 1, "{:.2f}"),
+    ("reprojection/rmse_px", "Reprojection RMSE [px]", 1, "{:.2f}"),
+    ("tracking/tracked_fraction", "Tracked [%]", 100, "{:.1f}"),
+    ("tracking/losses", "Losses", 1, "{:.0f}"),
+    ("tracking/recoveries", "Recoveries", 1, "{:.0f}"),
+]
+APPEARANCE = [
+    ("rendering/psnr_db", "PSNR [dB]", 1, "{:.2f}"),
+    ("rendering/ssim", "SSIM", 1, "{:.3f}"),
+    ("rendering/lpips", "LPIPS", 1, "{:.3f}"),
+]
+# Always together: pixels without a map are not part of the error.
+DEPTH = [("depth/rmse_m", "Depth RMSE [cm]", 100, "{:.1f}"), ("depth/coverage", "Depth coverage [%]", 100, "{:.1f}")]
+MEMORY = [
+    ("memory/map_final_mb", "Map [MB]", 1, "{:.2f}"),
+    ("memory/compression_ratio", "Compression", 1, "{:.1f}x"),
+    ("memory/map_update_median_ms", "Update, median [ms]", 1, "{:.0f}"),
+    ("memory/map_update_p95_ms", "Update, p95 [ms]", 1, "{:.0f}"),
+    ("memory/map_retrieval_median_ms", "Retrieval, median [ms]", 1, "{:.1f}"),
+]
+CHANGES = [
+    ("degradation/ate_rmse_m_change", "ATE change [cm]", 100, "{:+.2f}"),
+    ("degradation/rpe_translation_m_change", "RPE change [cm/s]", 100, "{:+.2f}"),
+    ("degradation/psnr_db_change", "PSNR change [dB]", 1, "{:+.2f}"),
+    ("degradation/ssim_change", "SSIM change", 1, "{:+.3f}"),
+    ("degradation/lpips_change", "LPIPS change", 1, "{:+.3f}"),
+    ("degradation/depth_rmse_m_change", "Depth RMSE change [cm]", 100, "{:+.1f}"),
+]
+TIMES = [
+    ("performance/frontend_time_s", "Frontend [s]", 1, "{:.0f}"),
+    ("performance/backend_time_s", "Backend [s]", 1, "{:.0f}"),
+    ("performance/end_to_end_time_s", "End to end [s]", 1, "{:.0f}"),
+    ("performance/end_to_end_offline_fps", "Offline throughput [frames/s]", 1, "{:.2f}"),
+]
+
 TABLES = {
     "frontend": (
         "Frontend: ORB, MoE, and both",
         [
-            ("trajectory/ate_rmse_m", "ATE [cm]", 100, "{:.2f}"),
-            ("trajectory/rpe_translation_m", "RPE [cm/s]", 100, "{:.2f}"),
-            ("trajectory/rpe_rotation_deg", "RPE [°/s]", 1, "{:.2f}"),
-            ("trajectory/scale_factor", "Scale factor", 1, "{:.3f}"),
-            ("tracking/tracked_fraction", "Tracked [%]", 100, "{:.1f}"),
-            ("tracking/mean_orb_pose_inliers", "ORB inliers", 1, "{:.0f}"),
-            ("tracking/mean_moe_pose_inliers", "MoE inliers", 1, "{:.0f}"),
-            ("runtime/mean_orb_ms", "ORB [ms]", 1, "{:.0f}"),
-            ("runtime/mean_moe_ms", "MoE [ms]", 1, "{:.0f}"),
-            ("runtime/mean_tracking_ms", "Tracking [ms]", 1, "{:.0f}"),
+            *LOCALIZATION,
+            ("performance/frontend_time_s", "Frontend [s]", 1, "{:.0f}"),
+            ("performance/frontend_offline_fps", "Offline throughput [frames/s]", 1, "{:.2f}"),
         ],
     ),
     "mapping": (
         "Mapping: storage and pruning",
         [
-            ("rendering/psnr_db", "PSNR [dB]", 1, "{:.2f}"),
-            ("rendering/lpips", "LPIPS", 1, "{:.3f}"),
-            ("rendering/dssim", "DSSIM", 1, "{:.4f}"),
-            ("rendering/psnr_db_online", "PSNR online [dB]", 1, "{:.2f}"),
-            ("geometry/accuracy_median_m", "Accuracy [cm]", 100, "{:.1f}"),
-            ("geometry/completeness_median_m", "Completeness [cm]", 100, "{:.1f}"),
+            *APPEARANCE, *DEPTH,
             ("geometry/f_score_5cm", "F-score 5 cm", 1, "{:.3f}"),
-            ("memory/final_gaussians", "Gaussians", 1, "{:.0f}"),
-            ("memory/mean_map_gpu_mb", "Map on GPU, mean [MB]", 1, "{:.2f}"),
-            ("memory/peak_map_cpu_mb", "Map on CPU, peak [MB]", 1, "{:.2f}"),
-            ("memory/peak_gpu_mb", "GPU peak [MB]", 1, "{:.0f}"),
-            ("memory/peak_process_rss_mb", "Process RAM [MB]", 1, "{:.0f}"),
-            ("runtime/mean_mapping_ms", "Mapping [ms/keyframe]", 1, "{:.0f}"),
-            ("runtime/mean_render_ms", "Render [ms]", 1, "{:.1f}"),
+            *MEMORY, *TIMES,
         ],
     ),
+    "budget": ("Memory budgets: what compression costs", [*MEMORY[:2], *APPEARANCE, *DEPTH, *CHANGES]),
+    "robustness": ("Robustness: ORB+MoE in every condition", [*LOCALIZATION[:5], *APPEARANCE, *DEPTH]),
     "planning": (
         "Planning: static and incremental map",
         [

@@ -48,7 +48,6 @@ def run_frontend(config: AmariConfig, force: bool = False) -> Path:
     settings = config.frontend
     np.random.seed(settings.seed)
     torch.manual_seed(settings.seed)
-    torch.cuda.reset_peak_memory_stats()
 
     sequence = TumSequence(config.dataset)
     use_orb, use_moe = "orb" in settings.features, "moe" in settings.features
@@ -113,7 +112,6 @@ def run_frontend(config: AmariConfig, force: bool = False) -> Path:
             },
             "versions": {name: version(name) for name in ("torch", "opencv-python-headless", "numpy")},
             "wall_time_s": round(time.perf_counter() - started, 2),
-            "peak_gpu_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1),
             "mean_timings_ms": {key: round(float(np.mean(value)), 2) for key, value in timings.items()},
             "final_keyframe_poses": final,
         }

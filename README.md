@@ -21,8 +21,8 @@ finished run is part of this branch. On Windows, use **PowerShell**, not WSL.
 **1. Get this branch** (about 150 MB)
 
 ```powershell
-git clone --depth 1 --branch amari-demo https://github.com/Kushagra481/amari_testbench.git amari-demo
-cd amari-demo
+git clone --depth 1 --branch amari-metrics https://github.com/Kushagra481/amari_testbench.git amari-metrics
+cd amari-metrics
 ```
 
 **2. Play the run**
@@ -51,7 +51,8 @@ Without `uv`, with Python 3.10 or newer: `pip install rerun-sdk==0.47.0`, then `
 | Reference, Rendered, Error | An image kept out of the map, the same view rendered from the map, and the difference |
 | Map and localization | The Gaussian map, the camera, its path (blue), the plan (orange), the previous plan (purple). Boxes: map regions on the GPU (orange) or in CPU memory (gray) |
 | Navigation | Obstacles (gray), free space (green), the goal and the plan |
-| Right column | Current numbers, latest planner events, Gaussians, memory, time per stage, information |
+| Right column, top | Current numbers, latest planner events |
+| Right column, tabs | **Localization**: errors over time. **Reconstruction**: image and depth quality. **Memory**: map size, compression, latencies. **Performance**: time per frame and for the whole run |
 
 The demo is a replay of a run that was computed earlier; it computes nothing itself.
 
@@ -70,7 +71,7 @@ The demo is a replay of a run that was computed earlier; it computes nothing its
 | Path | Content |
 | --- | --- |
 | `demo.py` | Plays the finished run |
-| `demo/freiburg1_desk.rrd` | Recording of the full run, 613 frames (92 MB) |
+| `demo/freiburg1_desk.rrd` | Recording of the full run, 613 frames (93 MB) |
 | `checkpoints/` | Trained weights of the learned features (22 MB) |
 | `src/`, `cpp/`, `run_slam.py` | The SLAM system that computed the run |
 
@@ -79,5 +80,6 @@ The demo is a replay of a run that was computed earlier; it computes nothing its
 - [Compute a run yourself](docs/COMPUTE.md): setup, what happens during a run, experiments, optional training. Needs an
   NVIDIA GPU and Linux or WSL2
 - [Results](docs/RESULTS.md): measured numbers, and what they do and do not show
+- [Metrics](docs/METRICS.md): definitions, units, and what is not available
 - [Pipeline](docs/SLAM.md): design, configuration, stored data, limits
 - [Evaluation testbench](docs/TESTBENCH.md): scores runs exported by any SLAM system

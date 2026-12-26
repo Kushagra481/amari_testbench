@@ -24,11 +24,11 @@ import pandas as pd
 
 from .config import AmariConfig, DatasetConfig
 from .dataset import TumSequence
-from .evaluation import position_errors
+from .evaluation import position_errors, relative_errors, unpruned_run
 from .records import RecordReader
 
 # Increase when the logged content changes, so that stored runs are logged again.
-LAYOUT_VERSION = 2
+LAYOUT_VERSION = 3
 IDENTITY_TAG = "amari.identity"
 
 # Upper limit that MLflow accepts per log_batch call.
@@ -37,6 +37,18 @@ SAMPLE_VIEWS = 6
 
 # Timeline columns that identify a frame instead of measuring something.
 NOT_MEASURED = ("frame_id", "timestamp", "status")
+
+# Stored for the pipeline itself, but not reported. The two parts of the map's
+# storage are reported as their sum.
+NOT_REPORTED = ("map_gpu_mb", "map_cpu_mb")
+NOT_REPORTED_PREFIX = "info_"
+
+# Metrics that are also logged as the difference from the suite's baseline.
+COMPARED = (
+    "trajectory/ate_rmse_m", "trajectory/rpe_translation_m", "trajectory/rpe_rotation_deg", "reprojection/rmse_px",
+    "tracking/tracked_fraction", "rendering/psnr_db", "rendering/ssim", "rendering/lpips", "depth/rmse_m",
+    "memory/map_final_mb", "memory/map_update_median_ms", "performance/end_to_end_time_s",
+)  # fmt: skip
 
 DATASET_URL = "https://cvg.cit.tum.de/data/datasets/rgbd-dataset"
 
@@ -61,8 +73,14 @@ def web_pages(config: AmariConfig, server: str) -> dict[str, str]:
     }
 
 
-def track(config: AmariConfig, experiment: str, label: str, frontend: Path, backend: Path | None = None) -> str:
+def track(
+    config: AmariConfig, experiment: str, label: str, frontend: Path, backend: Path | None = None,
+    baseline: tuple[str, dict[str, float]] | None = None,
+) -> str:  # fmt: skip
     """Log one evaluated run and return its MLflow run id.
+
+    Args:
+        baseline: Name and final metrics of the run to compare with.
 
     Stored runs are reused between invocations. Logging the same one twice would
     only create duplicates, so the existing MLflow run is returned instead.
@@ -74,7 +92,7 @@ def track(config: AmariConfig, experiment: str, label: str, frontend: Path, back
     client = mlflow.MlflowClient()
     experiment_id = _experiment(client, config, experiment)
     directories = [frontend] if backend is None else [frontend, backend]
-    identity = _identity(label, directories)
+    identity = _identity(label, directories, baseline)
     known = client.search_runs(
         [experiment_id], f"tags.`{IDENTITY_TAG}` = '{identity}' and attributes.status = 'FINISHED'", max_results=1
     )
@@ -94,6 +112,9 @@ def track(config: AmariConfig, experiment: str, label: str, frontend: Path, back
         "condition": manifests[0]["condition"],
         "features": config.frontend.features,
         "policy": config.backend.mapping.policy if backend else "none",
+        "input": "recorded images" if manifests[0]["condition"] == "clean" else "synthetic weather on recorded images",
+        "baseline": baseline[0] if baseline else "none",
+        "layout": str(LAYOUT_VERSION),
         "frontend_dir": str(frontend),
         "backend_dir": str(backend or "none"),
     }
@@ -101,7 +122,7 @@ def track(config: AmariConfig, experiment: str, label: str, frontend: Path, back
     status = RunStatus.FAILED
 
     try:
-        _log_content(client, run_id, config, manifests, frontend, backend)
+        _log_content(client, run_id, config, manifests, frontend, backend, baseline)
         status = RunStatus.FINISHED
     finally:
         client.set_terminated(run_id, RunStatus.to_string(status), end_time=end)
@@ -114,9 +135,9 @@ def final_metrics(frontend: Path, backend: Path | None = None) -> dict[str, floa
     metrics = _read(frontend / "evaluation.json")
 
     if backend is not None:
-        # The backend reports its own memory and runtime under the same names.
-        kept = {name: metrics[name] for name in ("trajectory", "tracking")}
-        metrics = {**kept, **_read(backend / "evaluation.json")}
+        kept = {name: metrics[name] for name in ("trajectory", "tracking", "reprojection")}
+        own = _read(backend / "evaluation.json")
+        metrics = {**kept, **own, "runtime": {**metrics["runtime"], **own["runtime"]}}
 
     return _flatten(metrics)
 
@@ -131,17 +152,56 @@ def per_frame_series(frontend: Path, backend: Path | None = None) -> pd.DataFram
     if backend is not None:
         timeline = pd.read_csv(backend / "timeline.csv")
         # The frontend timings are more detailed than their sum in the timeline.
-        extra = [name for name in timeline if name not in table and name != "status" and _is_number(timeline[name])]
+        timeline["map_mb"] = timeline["map_gpu_mb"] + timeline["map_cpu_mb"]
+        extra = [
+            name for name in timeline
+            if name not in (*table, *NOT_REPORTED, "status") and not name.startswith(NOT_REPORTED_PREFIX)
+            and _is_number(timeline[name])
+        ]  # fmt: skip
         table = table.merge(timeline[["frame_id", *extra]], on="frame_id", how="left")
+        views = pd.read_csv(backend / "views.csv").rename(columns=lambda name: name.replace("rmse_m", "depth_rmse_m"))
+        table = table.merge(views.rename(columns=lambda name: name.replace("coverage", "depth_coverage")), how="left")
+        unpruned = unpruned_run(backend, _read(backend / "manifest.json")) / "timeline.csv"
+
+        if unpruned.is_file():
+            reference = pd.read_csv(unpruned)
+            reference["map_mb"] = reference["map_gpu_mb"] + reference["map_cpu_mb"]
+            size = table[["frame_id"]].merge(reference[["frame_id", "map_mb"]], how="left")["map_mb"]
+            table["compression_ratio"] = size / table["map_mb"].where(table["map_mb"] > 0)
 
     sequence = TumSequence(DatasetConfig(**records.manifest["config"]["dataset"]))
     transform = np.array(_read(frontend / "evaluation.json")["trajectory"]["reference_from_map"])
-    positions = np.array([arrays["pose"][:3, 3] for _, arrays in records])
-    table["position_error_m"] = position_errors(sequence, table["timestamp"].to_numpy(), positions, transform)
-    return table
+    poses, reprojection = [], []
+
+    for _, arrays in records:
+        poses.append(arrays["pose"])
+        errors = arrays["reprojection_errors"][arrays["pose_inliers"]]
+        reprojection.append(float(np.sqrt(np.mean(np.square(errors)))) if len(errors) else np.nan)
+
+    times = table["timestamp"].to_numpy()
+    table["reprojection_rmse_px"] = reprojection
+    table["position_error_m"] = position_errors(sequence, times, np.array(poses)[:, :3, 3], transform)
+    return table.join(relative_errors(sequence, times, np.array(poses)))
 
 
-def _log_content(client, run_id: str, config: AmariConfig, manifests: list, frontend: Path, backend: Path | None) -> None:
+def series_statistics(table: pd.DataFrame) -> dict[str, float]:
+    """Mean, median and 95th percentile of every measured series."""
+    result = {}
+
+    for name in table.columns:
+        values = table[name].astype(float).dropna() if name not in NOT_MEASURED else []
+
+        if len(values):
+            result[f"{name}_mean"], result[f"{name}_median"] = float(values.mean()), float(values.median())
+            result[f"{name}_p95"] = float(np.percentile(values, 95))
+
+    return result
+
+
+def _log_content(
+    client, run_id: str, config: AmariConfig, manifests: list, frontend: Path, backend: Path | None,
+    baseline: tuple[str, dict[str, float]] | None,
+) -> None:  # fmt: skip
     from mlflow.entities import DatasetInput, InputTag, Metric, Param
 
     models = manifests[0]["models"]
@@ -158,10 +218,20 @@ def _log_content(client, run_id: str, config: AmariConfig, manifests: list, fron
     table = per_frame_series(frontend, backend)
     # Sequence time, so that the "relative time" axis shows time in the recording.
     milliseconds = (table["timestamp"] * 1000).round().astype("int64")
+    final = final_metrics(frontend, backend)
+    single = {**final, **{f"statistics/{name}": value for name, value in series_statistics(table).items()}}
+
+    if baseline:
+        single |= {
+            f"vs_baseline/{name}": final[name] - baseline[1][name]
+            for name in COMPARED
+            if name in final and name in baseline[1]
+        }
+
     # MLflow rejects NaN and infinity in its SQL store; a gap says the same.
     metrics = [
         Metric(name, value, int(milliseconds.iloc[-1]), 0)
-        for name, value in final_metrics(frontend, backend).items()
+        for name, value in single.items()
         if np.isfinite(value)
     ] + [
         Metric(f"per_frame/{name}", float(value), int(time), int(frame))
@@ -181,7 +251,7 @@ def _log_content(client, run_id: str, config: AmariConfig, manifests: list, fron
     if backend is None:
         return
 
-    for file in ("evaluation.json", "plans.json", "timeline.csv"):
+    for file in ("evaluation.json", "plans.json", "views.csv"):
         client.log_artifact(run_id, str(backend / file), "backend")
 
     # A few renders of withheld frames; the rest stays in the run directory.
@@ -216,9 +286,9 @@ def _dataset(manifest: dict[str, Any]):
     )
 
 
-def _identity(label: str, directories: list[Path]) -> str:
+def _identity(label: str, directories: list[Path], baseline: tuple[str, dict[str, float]] | None) -> str:
     """Changes when a run is recomputed or evaluated differently."""
-    digest = hashlib.sha256(f"{LAYOUT_VERSION}:{label}".encode())
+    digest = hashlib.sha256(f"{LAYOUT_VERSION}:{label}:{baseline}".encode())
 
     for directory in directories:
         for file in ("manifest.json", "evaluation.json"):

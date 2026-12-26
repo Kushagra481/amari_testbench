@@ -74,7 +74,7 @@ def run_backend(config: AmariConfig, frontend: Path, label: str = "run", force: 
         replay.step(index, frame, arrays)
 
         if index % 100 == 0:
-            print(f"backend: frame {index}/{len(records)}, {len(replay.mapper.store)} Gaussians", flush=True)
+            print(f"backend: frame {index}/{len(records)}, map {sum(replay.mapper.store.megabytes()):.2f} MB", flush=True)
 
     replay.finish(label)
 
@@ -93,7 +93,6 @@ class _Replay:
         self.process = psutil.Process(os.getpid())
         self._limit_gpu_memory()
         torch.manual_seed(self.config.seed)
-        torch.cuda.reset_peak_memory_stats()
 
         self.mapper = Mapper(self.config.mapping, records.intrinsics, records.size, self.config.seed)
         self.navigator: Navigator | None = None
@@ -106,12 +105,12 @@ class _Replay:
         self.started = time.perf_counter()
 
     def step(self, index: int, frame: dict[str, Any], arrays: dict[str, np.ndarray]) -> None:
+        step_begin = time.perf_counter()
         frame_id, pose = frame["frame_id"], arrays["pose"]
         report = analyse(arrays["information"], float(arrays["median_depth"]), self.config.information)
         withheld = index % self.config.holdout_every == self.config.holdout_every - 1
         is_keyframe = frame["is_keyframe"]
-        mapping_ms = render_ms = float("nan")
-        changes = {"added": 0, "removed": 0}
+        mapping_ms = render_ms = retrieval_ms = float("nan")
 
         if is_keyframe:
             self.keyframe_poses[frame_id] = pose
@@ -134,11 +133,12 @@ class _Replay:
             depth = self.records.depth(frame_id)
             torch.cuda.synchronize()
             begin = time.perf_counter()
-            changes = self.mapper.add_keyframe(
+            self.mapper.add_keyframe(
                 frame_id, current, self.records.image(frame_id), depth, _trust(arrays), densify=reliable
             )
             torch.cuda.synchronize()
             mapping_ms = 1e3 * (time.perf_counter() - begin)
+            retrieval_ms = self.mapper.retrieval_ms
 
             if reliable:
                 self._update_navigation(index, current, depth)
@@ -148,6 +148,7 @@ class _Replay:
 
         if withheld:
             render_ms = self._render_withheld(frame_id, current)
+            retrieval_ms = self.mapper.retrieval_ms
 
         if map_changed and len(self.mapper.views) % SNAPSHOT_EVERY == 1:
             self._snapshot(frame_id)
@@ -163,17 +164,13 @@ class _Replay:
                 "is_keyframe": is_keyframe,
                 "withheld": withheld,
                 "frontend_ms": frame["orb_ms"] + frame["moe_ms"] + frame["tracking_ms"],
+                "backend_ms": 1e3 * (time.perf_counter() - step_begin),
                 "mapping_ms": mapping_ms,
+                "retrieval_ms": retrieval_ms,
                 "render_ms": render_ms,
                 "planning_ms": plan.planning_ms if plan else float("nan"),
-                "active_gaussians": store.num_active,
-                "archived_gaussians": store.num_archived,
-                "added": changes["added"],
-                "removed": changes["removed"],
                 "map_gpu_mb": active_mb,
                 "map_cpu_mb": archived_mb,
-                "gpu_allocated_mb": torch.cuda.memory_allocated() / 2**20,
-                "process_rss_mb": self.process.memory_info().rss / 2**20,
                 "info_rank": report.rank,
                 "info_min_eigenvalue": report.min_eigenvalue,
                 "info_condition": report.condition_number,
@@ -210,9 +207,6 @@ class _Replay:
             "goal": self.navigator.goal.tolist() if self.navigator else None,
             "withheld_frames": self.withheld,
             "snapshots": self.snapshots,
-            "gaussians": len(store),
-            "peak_gpu_mb": round(torch.cuda.max_memory_allocated() / 2**20, 1),
-            "peak_process_rss_mb": round(float(table["process_rss_mb"].max()), 1),
             "wall_time_s": round(time.perf_counter() - self.started, 2),
         }
         (self.directory / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
@@ -234,20 +228,23 @@ class _Replay:
     def _render_withheld(self, frame_id: int, pose: np.ndarray) -> float:
         torch.cuda.synchronize()
         begin = time.perf_counter()
-        image, _, _ = self.mapper.render_from(pose)
+        image, depth, alpha = self.mapper.render_from(pose)
         elapsed = 1e3 * (time.perf_counter() - begin)
         self.withheld.append(frame_id)
-        _write_image(self.directory / "views" / f"{frame_id:06d}_online.png", image)
+        self._save_view(f"{frame_id:06d}_online", image, depth, alpha)
         return elapsed
 
     def _save_final_views(self, poses: dict[int, np.ndarray]) -> None:
         for frame_id in self.withheld:
             image, depth, alpha = self.mapper.render_from(poses[frame_id])
-            _write_image(self.directory / "views" / f"{frame_id:06d}_final.png", image)
-            np.savez_compressed(
-                self.directory / "views" / f"{frame_id:06d}_final.npz",
-                depth=depth.astype(np.float16), alpha=alpha.astype(np.float16),
-            )  # fmt: skip
+            self._save_view(f"{frame_id:06d}_final", image, depth, alpha)
+
+    def _save_view(self, name: str, image: np.ndarray, depth: np.ndarray, alpha: np.ndarray) -> None:
+        path = self.directory / "views" / name
+        _write_image(path.with_suffix(".png"), image)
+        np.savez_compressed(
+            path.with_suffix(".npz"), depth=depth.astype(np.float16), alpha=alpha.astype(np.float16)
+        )
 
     def _snapshot(self, frame_id: int) -> None:
         data, regions = self.mapper.store.snapshot(), self.mapper.store.summary()
