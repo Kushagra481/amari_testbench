@@ -168,6 +168,43 @@ def test_backend_metrics_and_recording(completed):
     assert recording.stat().st_size > 100_000
 
 
+def test_replay_reaches_the_viewer_at_camera_speed(completed, tmp_path):
+    import socket
+    import time
+    from urllib.parse import urlsplit
+    from urllib.request import urlopen
+
+    from amari.live import open_viewer
+    from amari.records import RecordReader
+    from amari.viewer import write_recording
+
+    _, frontend, backend = completed
+    frames = RecordReader(frontend).frames
+
+    with open_viewer(browser=False) as viewer:
+        assert urlopen(viewer.page).status == 200
+        began = time.monotonic()
+        recording = write_recording(frontend, backend, tmp_path / "live.rrd", viewer.relay)
+        assert time.monotonic() - began >= frames[-1]["timestamp"] - frames[0]["timestamp"]
+
+    assert recording.stat().st_size > 100_000
+    assert viewer.process.poll() is not None
+
+    with socket.socket() as probe:  # The server is gone, not only a script that started it.
+        assert probe.connect_ex(("127.0.0.1", urlsplit(viewer.page).port)) != 0
+
+
+def test_a_missing_browser_does_not_stop_the_run(monkeypatch):
+    from amari import live
+
+    def fail(*_, **__):
+        raise OSError("Exec format error")
+
+    monkeypatch.setattr(live.subprocess, "run", fail)
+    monkeypatch.setattr(live.webbrowser, "open", fail)
+    live._open_page("http://localhost:9090")
+
+
 def test_viewer_shows_the_replaced_plan(monkeypatch):
     """A replan draws the old and the new path. A first plan replaces nothing."""
     from amari import viewer

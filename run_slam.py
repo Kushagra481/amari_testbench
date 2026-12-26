@@ -1,6 +1,7 @@
 """Command line of the SLAM pipeline.
 
-    python run_slam.py run                      both passes, evaluation, recording
+    python run_slam.py run                      both passes, evaluation, then the viewer
+    python run_slam.py run --no-view            the same without the viewer
     python run_slam.py run --set dataset.max_frames=100
     python run_slam.py suite mapping            baseline experiments
     python run_slam.py mlflow                   open the tracked runs in the browser
@@ -28,6 +29,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=ROOT / "config" / "amari.yaml")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override one setting")
     parser.add_argument("--export", type=Path, metavar="DIR", help="run: also export for run_evaluation.py")
+    parser.add_argument("--no-view", action="store_true", help="run: do not open the viewer")
     parser.add_argument("--port", type=int, default=5000, help="mlflow: port of the web page")
     parser.add_argument("--force", action="store_true", help="repeat runs that already exist")
     options = parser.parse_args()
@@ -50,6 +52,7 @@ def _run(options: argparse.Namespace) -> int:
     from amari.config import load_amari_config
     from amari.evaluation import evaluate_backend, evaluate_frontend
     from amari.frontend.pipeline import run_frontend
+    from amari.live import open_viewer
     from amari.tracking import track
     from amari.viewer import write_recording
 
@@ -64,10 +67,21 @@ def _run(options: argparse.Namespace) -> int:
 
         print(f"exported to {export_run(frontend, backend, options.export)}")
 
-    recording = write_recording(frontend, backend, backend / "recording.rrd")
     run_id = track(config, "amari_run", frontend.name, frontend, backend)
-    print(f"\nrecording: {recording}\nopen it with: {Path(sys.executable).with_name('rerun')} {recording}")
     print(f"\nMLflow: experiment amari_run, run {run_id}\nopen it with: {sys.executable} run_slam.py mlflow")
+    recording = backend / "recording.rrd"
+
+    if options.no_view:
+        write_recording(frontend, backend, recording)
+        print(f"\nrecording: {recording}")
+        return 0
+
+    with open_viewer() as viewer:
+        print(f"\nviewer: {viewer.page}\nThe replay starts now. Open this page if no browser appeared.", flush=True)
+        write_recording(frontend, backend, recording, viewer.relay)
+        print(f"\nrecording: {recording}\nReplay complete. The page stays available until Ctrl+C.", flush=True)
+        viewer.wait()
+
     return 0
 
 

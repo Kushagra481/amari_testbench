@@ -32,11 +32,14 @@ bash scripts/download_data.sh
 ~/amari/venv/bin/python run_slam.py run --set frontend.features=orb
 ```
 
-This uses ORB features only, so it works right away. It prints the measured errors, and where the recording is.
+This uses ORB features only, so it works right away. It computes both passes, prints the measured errors, and
+then opens the Rerun viewer in your browser. There the run plays like a live system, at camera speed or as fast
+as the browser can draw: features, map, robot and plan appear frame by frame. You can pause, go back to any frame, and turn the 3D views. Ctrl+C in the terminal ends it.
 
-**3. Watch the result.** Step 2 prints the command that opens the recording in Rerun.
+The first run takes several minutes before the viewer opens. After that, the same command reuses the stored results and
+replays them. `--no-view` skips the viewer and only writes the recording.
 
-**4. See the metrics in MLflow**
+**3. See the metrics in MLflow**
 
 ```bash
 ~/amari/venv/bin/python run_slam.py mlflow
@@ -81,16 +84,6 @@ original recording. Runs that already exist are reused; `--force` repeats them.
 | Artifacts | Configuration, evaluation, per-frame table, plans, sample renders |
 
 Each stored run appears once, with the time and duration of its computation. The database is `~/amari/runs/mlflow.db`.
-
-## Make the video
-
-Tested on Windows. Needs `rerun-sdk` and `imageio-ffmpeg`, and the recording from step 2:
-
-```bash
-python scripts/record_video.py recording.rrd docs/media/amari_slam
-```
-
-It plays the recording in hidden Rerun viewers and writes the MP4 and the GIF shown above.
 
 ## More
 

@@ -8,6 +8,7 @@ summary panel states that this is a replay.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -53,8 +54,12 @@ PLAN_REASONS = {
 SHOWN_EVENTS = 5  # Most recent planner events, newest first.
 
 
-def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
-    """Write the recording for one frontend run and one backend run built on it."""
+def write_recording(frontend: Path, backend: Path, output: Path, relay: str | None = None) -> Path:
+    """Write the recording for one frontend run and one backend run built on it.
+
+    With the address of a Rerun relay, the frames also go there, no faster than
+    the camera took them, so that a viewer shows the run as it unfolds.
+    """
     records = RecordReader(frontend)
     manifest = json.loads((backend / "manifest.json").read_text(encoding="utf-8"))
     timeline = pd.read_csv(backend / "timeline.csv").set_index("frame_id")
@@ -63,10 +68,12 @@ def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
 
     recording = rr.RecordingStream(APPLICATION_ID, recording_id=f"{frontend.name}/{backend.name}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    recording.save(str(output), default_blueprint=_blueprint())
+    sinks = [rr.FileSink(str(output))] + ([rr.GrpcSink(relay)] if relay else [])
+    recording.set_sinks(*sinks, default_blueprint=_blueprint())
     _log_static(recording, records, manifest, backend)
 
     start = records.frames[0]["timestamp"]
+    began = time.monotonic()
     trajectory: list[np.ndarray] = []
     previous: np.ndarray | None = None
     plan: dict[str, Any] | None = None  # The plan in force.
@@ -74,6 +81,10 @@ def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
 
     for frame, arrays in records:
         frame_id = frame["frame_id"]
+
+        if relay:
+            time.sleep(max(0.0, began + frame["timestamp"] - start - time.monotonic()))
+
         recording.set_time("frame", sequence=frame_id)
         recording.set_time("time", duration=frame["timestamp"] - start)
         image = records.image(frame_id)

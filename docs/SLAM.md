@@ -30,7 +30,7 @@ demonstrated.
 | Gaussian and spatial layer, archive, pruning | `backend/store.py` |
 | Occupancy map, A*, replanning | `backend/navigation.py` |
 | Offline metrics | `evaluation.py` |
-| Rerun, MLflow, experiments, testbench export | `viewer.py`, `tracking.py`, `experiments.py`, `export.py` |
+| Rerun, MLflow, experiments, testbench export | `viewer.py`, `live.py`, `tracking.py`, `experiments.py`, `export.py` |
 
 ## Run
 
@@ -89,7 +89,9 @@ estimated with random probes.
 **Storage.** Regions of 0.5 m that no current view needs move to CPU memory and
 return when seen again.
 
-**Viewer.** One Rerun recording holds both passes on shared frame and time
+**Viewer.** `run` streams the stored run to a Rerun page in the browser, at most at
+camera speed, and writes the same data to `recording.rrd`. The browser is used because
+the native Rerun window does not start under WSL2. One Rerun recording holds both passes on shared frame and time
 axes, so any selected frame shows its features, map, pose and plan together. On
 a replan the replaced path stays visible in purple and the event is listed with
 its reason. The Gaussian and navigation maps change at snapshots, every fifth
