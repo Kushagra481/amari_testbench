@@ -89,6 +89,12 @@ estimated with random probes.
 **Storage.** Regions of 0.5 m that no current view needs move to CPU memory and
 return when seen again.
 
+**Viewer.** One Rerun recording holds both passes on shared frame and time
+axes, so any selected frame shows its features, map, pose and plan together. On
+a replan the replaced path stays visible in purple and the event is listed with
+its reason. The Gaussian and navigation maps change at snapshots, every fifth
+keyframe used for mapping; renders appear for withheld frames.
+
 **Navigation.** The camera is hand-held, so planning is 3D, for a sphere. The
 recorded camera does not follow the plan; leaving it triggers a replan.
 

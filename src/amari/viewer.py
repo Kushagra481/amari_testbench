@@ -29,11 +29,12 @@ PREVIEW_SIZE = (320, 240)
 ORB_COLOR, MOE_COLOR = [42, 120, 214], [235, 104, 52]
 INLIER_COLOR, OUTLIER_COLOR = [27, 175, 122], [227, 73, 72]
 ESTIMATE_COLOR, REFERENCE_COLOR, PLAN_COLOR = [42, 120, 214], [140, 140, 140], [237, 161, 0]
-GOAL_COLOR, OBSTACLE_COLOR, FREE_COLOR = [232, 123, 164], [120, 110, 100], [27, 175, 122, 40]
+REPLACED_COLOR = [178, 110, 230]  # The plan that the current one replaced.
+GOAL_COLOR, OBSTACLE_COLOR, FREE_COLOR = [232, 123, 164], [120, 110, 100], [24, 100, 74]
 
 SERIES = {
-    "plots/memory/gpu_allocated_mb": ("gpu_allocated_mb", "GPU allocated [MB]", [57, 135, 229]),
-    "plots/memory/process_rss_mb": ("process_rss_mb", "CPU process [MB]", [217, 89, 38]),
+    "plots/gpu/allocated_mb": ("gpu_allocated_mb", "GPU allocated [MB]", [57, 135, 229]),
+    "plots/cpu/process_rss_mb": ("process_rss_mb", "CPU process [MB]", [217, 89, 38]),
     "plots/gaussians/active": ("active_gaussians", "active", [57, 135, 229]),
     "plots/gaussians/archived": ("archived_gaussians", "archived", [217, 89, 38]),
     "plots/latency/render_ms": ("render_ms", "rendering [ms]", [57, 135, 229]),
@@ -42,6 +43,14 @@ SERIES = {
     "plots/latency/frontend_ms": ("frontend_ms", "frontend [ms]", [201, 133, 0]),
     "plots/information/log_det": ("info_log_det", "log det", [57, 135, 229]),
 }
+
+PLAN_REASONS = {
+    "initial": "first plan",
+    "blocked": "path blocked",
+    "off_path": "robot left path",
+    "retry": "no path before",
+}
+SHOWN_EVENTS = 5  # Most recent planner events, newest first.
 
 
 def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
@@ -60,6 +69,8 @@ def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
     start = records.frames[0]["timestamp"]
     trajectory: list[np.ndarray] = []
     previous: np.ndarray | None = None
+    plan: dict[str, Any] | None = None  # The plan in force.
+    events: list[str] = []
 
     for frame, arrays in records:
         frame_id = frame["frame_id"]
@@ -71,7 +82,15 @@ def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
         _log_frontend(recording, image, arrays, previous)
         _log_pose(recording, arrays["pose"], trajectory, image)
         _log_series(recording, timeline.loc[frame_id])
-        recording.log("status/current", rr.TextDocument(_status(frame, arrays, timeline.loc[frame_id], start)))
+
+        if frame_id in plans:
+            event = _log_plan(recording, plans[frame_id], plan)
+            plan = plans[frame_id]
+            events.append(f"{frame['timestamp'] - start:5.1f} s  {event}")
+            recording.log("status/planner", rr.TextDocument("\n".join(events[: -SHOWN_EVENTS - 1 : -1])))
+
+        text = _status(frame, arrays, timeline.loc[frame_id], start) + "\n" + _plan_status(plan, len(events))
+        recording.log("status/current", rr.TextDocument(text))
 
         if frame["status"] == "predicted":
             recording.log("status/events", rr.TextLog("tracking failed, pose predicted", level="WARN"))
@@ -79,8 +98,6 @@ def write_recording(frontend: Path, backend: Path, output: Path) -> Path:
             _log_render(recording, backend, sequence, frame_id)
         if frame_id in manifest["snapshots"]:
             _log_map(recording, backend / "maps" / f"{frame_id:06d}.npz", manifest["config"]["mapping"]["region_size_m"])
-        if frame_id in plans:
-            _log_plan(recording, plans[frame_id])
 
         previous = arrays["pixels"]
 
@@ -209,19 +226,32 @@ def _log_map(recording: rr.RecordingStream, path: Path, region_size: float) -> N
             )  # fmt: skip
 
         recording.log("navigation/occupied", rr.Points3D(data["occupied"], colors=OBSTACLE_COLOR, radii=0.035))
-        recording.log("navigation/free", rr.Points3D(data["free"], colors=FREE_COLOR, radii=0.008))
+        recording.log("navigation/free", rr.Points3D(data["free"], colors=FREE_COLOR, radii=0.006))
 
 
-def _log_plan(recording: rr.RecordingStream, plan: dict[str, Any]) -> None:
+def _log_plan(recording: rr.RecordingStream, plan: dict[str, Any], replaced: dict[str, Any] | None) -> str:
+    """Draw a new plan next to the one it replaces. Returns a description of the event."""
     found = plan["status"] == "ok"
-    strips = [plan["path"]] if found else []
+    before = [replaced["path"]] if replaced and replaced["status"] == "ok" else []
 
-    for entity in ("world/planned_path", "navigation/planned_path"):
-        recording.log(entity, rr.LineStrips3D(strips, colors=PLAN_COLOR, radii=0.012))
+    for space in ("world", "navigation"):
+        recording.log(f"{space}/replaced_path", rr.LineStrips3D(before, colors=REPLACED_COLOR, radii=0.01))
+        recording.log(
+            f"{space}/planned_path", rr.LineStrips3D([plan["path"]] if found else [], colors=PLAN_COLOR, radii=0.012)
+        )
 
-    text = f"plan ({plan['reason']}): "
+    text = f"{PLAN_REASONS[plan['reason']]}: "
     text += f"{plan['length_m']:.2f} m, {plan['planning_ms']:.0f} ms" if found else "no path"
     recording.log("status/events", rr.TextLog(text, level="INFO" if found else "WARN"))
+    return text
+
+
+def _plan_status(plan: dict[str, Any] | None, planned: int) -> str:
+    if plan is None:
+        return "plan: none yet"
+    if plan["status"] != "ok":
+        return f"plan {planned}: no path"
+    return f"plan {planned}: {plan['length_m']:.2f} m, clearance {plan['clearance_m']:.2f} m"
 
 
 def _status(frame: dict[str, Any], arrays: dict[str, np.ndarray], row: pd.Series, start: float) -> str:
@@ -267,8 +297,10 @@ def _summary(records: RecordReader, manifest: dict[str, Any], evaluation: Path) 
 
 
 def _blueprint() -> rrb.Blueprint:
-    def plot(name: str) -> rrb.TimeSeriesView:
-        return rrb.TimeSeriesView(origin=f"plots/{name}", name=name.capitalize())
+    def plot(name: str, title: str = "") -> rrb.TimeSeriesView:
+        # A title replaces the legend of a plot with a single curve.
+        legend = rrb.PlotLegend(visible=not title)
+        return rrb.TimeSeriesView(origin=f"plots/{name}", name=title or name.capitalize(), plot_legend=legend)
 
     return rrb.Blueprint(
         rrb.Horizontal(
@@ -286,7 +318,8 @@ def _blueprint() -> rrb.Blueprint:
                 # The camera pose and goal belong in this view too.
                 rrb.Spatial3DView(
                     origin="/", name="Navigation",
-                    contents=["navigation/occupied", "navigation/planned_path", "world/goal",
+                    contents=["navigation/occupied", "navigation/free", "navigation/planned_path",
+                              "navigation/replaced_path", "world/goal",
                               "world/current_position", "world/estimated_trajectory"],
                 ),  # fmt: skip
                 row_shares=[3, 2],
@@ -295,13 +328,15 @@ def _blueprint() -> rrb.Blueprint:
                 rrb.Tabs(
                     rrb.TextDocumentView(origin="status/current", name="Current frame"),
                     rrb.TextDocumentView(origin="summary", name="Summary"),
-                    rrb.TextLogView(origin="status/events", name="Events"),
+                    rrb.TextLogView(origin="status/events", name="Log"),
                 ),
+                rrb.TextDocumentView(origin="status/planner", name="Planner events"),
                 plot("gaussians"),
-                plot("memory"),
+                # Separate axes: the process uses far more memory than the map on the GPU.
+                rrb.Horizontal(plot("gpu", "VRAM"), plot("cpu", "RAM")),
                 plot("latency"),
                 plot("information"),
-                row_shares=[2, 1, 1, 1, 1],
+                row_shares=[1.6, 1.2, 1, 1, 1, 1],
             ),
             column_shares=[4, 4, 2],
         ),

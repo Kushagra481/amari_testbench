@@ -168,6 +168,34 @@ def test_backend_metrics_and_recording(completed):
     assert recording.stat().st_size > 100_000
 
 
+def test_viewer_shows_the_replaced_plan(monkeypatch):
+    """A replan draws the old and the new path. A first plan replaces nothing."""
+    from amari import viewer
+
+    logged = {}
+
+    class Recording:
+        def log(self, entity, value):
+            logged[entity] = value
+
+    monkeypatch.setattr(viewer.rr, "LineStrips3D", lambda strips, **_: strips)
+    monkeypatch.setattr(viewer.rr, "TextLog", lambda text, **_: text)
+    old = {"status": "ok", "reason": "initial", "path": [[0, 0, 0], [1, 0, 0]], "length_m": 1.0, "planning_ms": 5.0}
+    new = {**old, "reason": "blocked", "path": [[0, 0, 0], [0, 1, 0]]}
+
+    viewer._log_plan(Recording(), old, None)
+    assert logged["navigation/replaced_path"] == []
+
+    viewer._log_plan(Recording(), new, old)
+    assert logged["navigation/replaced_path"] == [old["path"]]
+    assert logged["navigation/planned_path"] == [new["path"]]
+    assert "blocked" in logged["status/events"]
+
+    viewer._log_plan(Recording(), {**new, "status": "no_path", "path": []}, new)
+    assert logged["navigation/planned_path"] == []
+    assert "no path" in logged["status/events"]
+
+
 def test_export_is_scored_by_the_testbench(completed, tmp_path):
     """The independent testbench must agree with the pipeline's own ATE."""
     from amari.evaluation import evaluate_backend

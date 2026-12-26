@@ -3,12 +3,14 @@
 Monocular RGB SLAM with ORB and learned features, a memory-bounded 3D Gaussian map and path planning, evaluated on the
 real [TUM RGB-D dataset](https://cvg.cit.tum.de/data/datasets/rgbd-dataset).
 
-![Amari SLAM replay in Rerun: features, Gaussian map, navigation map, renders and diagnostics](docs/media/amari_slam.gif)
+[![Amari SLAM replay in Rerun: features, Gaussian map, navigation map, renders and diagnostics](docs/media/amari_slam.gif)](docs/media/amari_slam.mp4)
+
+**[Watch the full-quality video (MP4, camera speed)](docs/media/amari_slam.mp4)**
 
 *The full TUM `freiburg1_desk` run (613 frames) in Rerun, at twice camera speed.
-Blue is the estimated trajectory, orange the planned path, gray the ground
-truth (shown for comparison only). This is a replay: frontend and backend ran
-one after the other, slower than real time. Images from the
+Blue is the estimated trajectory, orange the planned path, purple the plan it
+replaced, green dots free space, gray the ground truth (shown for comparison
+only). This is a replay: frontend and backend ran one after the other, slower than real time. Images from the
 [TUM RGB-D dataset](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), CC BY 4.0.*
 
 ## Run it on TUM data
@@ -79,6 +81,16 @@ original recording. Runs that already exist are reused; `--force` repeats them.
 | Artifacts | Configuration, evaluation, per-frame table, plans, sample renders |
 
 Each stored run appears once, with the time and duration of its computation. The database is `~/amari/runs/mlflow.db`.
+
+## Make the video
+
+Tested on Windows. Needs `rerun-sdk` and `imageio-ffmpeg`, and the recording from step 2:
+
+```bash
+python scripts/record_video.py recording.rrd docs/media/amari_slam
+```
+
+It plays the recording in hidden Rerun viewers and writes the MP4 and the GIF shown above.
 
 ## More
 
