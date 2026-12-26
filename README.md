@@ -47,11 +47,11 @@ bash scripts/download_data.sh
 ~/amari/venv/bin/python run_slam.py run
 ```
 
-This uses ORB and the learned features, with the trained weights from `checkpoints/`. It computes both passes, prints the measured errors, and
-then opens the Rerun viewer in your browser. There the run plays like a live system, at camera speed or as fast
-as the browser can draw: features, map, robot and plan appear frame by frame. You can pause, go back to any frame, and
-turn the 3D views. Ctrl+C in the terminal ends it. [What happens during the run](#what-happens-when-you-run-it) is
-explained below.
+This uses ORB and the learned features, with the trained weights from `checkpoints/`. It computes both passes, prints
+the measured errors, and then opens the Rerun viewer in your browser. There the run plays like a live system, at
+camera speed or as fast as the browser can draw: features, map, robot and plan appear frame by frame. You can pause,
+go back to any frame, and turn the 3D views. Ctrl+C in the terminal ends it. [What happens during the
+run](#what-happens-when-you-run-it) is explained below.
 
 The first run takes several minutes before the viewer opens. After that, the same command reuses the stored results and
 replays them. `--no-view` skips the viewer and only writes the recording.
