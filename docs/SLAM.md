@@ -34,7 +34,7 @@ demonstrated.
 
 ## Run
 
-The [README](../README.md) has the steps. In addition:
+[COMPUTE.md](COMPUTE.md) has the steps. In addition:
 
 ```bash
 PY=~/amari/venv/bin/python
