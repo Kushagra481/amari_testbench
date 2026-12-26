@@ -1,0 +1,9 @@
+{
+  "val_match_accuracy": 0.9580782860824743,
+  "val_router_accuracy": 0.8625,
+  "val_router_clear": 1.0,
+  "val_router_fog": 1.0,
+  "val_router_night": 1.0,
+  "val_router_rain": 0.7916666666666666,
+  "val_router_snow": 0.5208333333333334
+}

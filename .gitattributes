@@ -5,3 +5,5 @@
 data/** -text
 *.ply binary
 *.npz binary
+*.rrd binary
+*.pth binary

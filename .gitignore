@@ -12,6 +12,5 @@ __pycache__/
 
 # SLAM pipeline: compiled core, checkpoints, frontend and backend records
 /src/amari/amari_core*.so
-/checkpoints/
 /runs/
 /data/input/tum_*/

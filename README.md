@@ -13,6 +13,21 @@ replaced, green dots free space, gray the ground truth (shown for comparison
 only). This is a replay: frontend and backend ran one after the other, slower than real time. Images from the
 [TUM RGB-D dataset](https://cvg.cit.tum.de/data/datasets/rgbd-dataset), CC BY 4.0.*
 
+## Watch it now
+
+This branch contains a finished run and the trained weights. To see the run, in PowerShell:
+
+```powershell
+git clone --depth 1 --branch amari-demo https://github.com/Kushagra481/amari_testbench.git
+cd amari_testbench
+uv run demo.py
+```
+
+That is all: no GPU, WSL, dataset or training. A Rerun window opens and plays the run from the first frame. `uv` installs
+the viewer by itself the first time. Without `uv`: `pip install rerun-sdk==0.47.0`, then `python demo.py`.
+
+The rest of this page is only needed to compute a run yourself.
+
 ## Run it on TUM data
 
 You need an NVIDIA GPU, Linux or WSL2, `uv` and `g++`. On Windows, open WSL2 first by typing `wsl` in this directory. All
@@ -29,10 +44,10 @@ bash scripts/download_data.sh
 **2. Run SLAM on `freiburg1_desk`**
 
 ```bash
-~/amari/venv/bin/python run_slam.py run --set frontend.features=orb
+~/amari/venv/bin/python run_slam.py run
 ```
 
-This uses ORB features only, so it works right away. It computes both passes, prints the measured errors, and
+This uses ORB and the learned features, with the trained weights from `checkpoints/`. It computes both passes, prints the measured errors, and
 then opens the Rerun viewer in your browser. There the run plays like a live system, at camera speed or as fast
 as the browser can draw: features, map, robot and plan appear frame by frame. You can pause, go back to any frame, and
 turn the 3D views. Ctrl+C in the terminal ends it. [What happens during the run](#what-happens-when-you-run-it) is
@@ -53,13 +68,12 @@ in the search box to see the curves over the sequence.
 > If MLflow says *"Send your first trace"*, it is in GenAI mode, which does not show these runs. Switch to **Model
 > training** at the top left. The printed links do that already.
 
-### With the learned (MoE) features
+### Training (optional)
 
-The trained weights are not in the repository. Train them once on `freiburg3`, then run the default configuration:
+The trained weights are included. To train them again on `freiburg3`, which replaces the included file:
 
 ```bash
 PYTHONPATH=src ~/amari/venv/bin/python -m amari.moe.train
-~/amari/venv/bin/python run_slam.py run
 ```
 
 ### The experiments behind the results
